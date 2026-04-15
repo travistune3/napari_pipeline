@@ -1,0 +1,87 @@
+# =============================================================================
+# Data directories (large raw/processed image files — not tracked)
+# =============================================================================
+images/
+Force_verify/
+output/*
+!output/.gitkeep
+notebooks/
+old_segmentation/
+project_folder/classifier.pkl
+project_folder/images/**/*.tif
+project_folder/output/*
+!project_folder/output/.gitkeep
+
+
+# =============================================================================
+# Python
+# =============================================================================
+__pycache__/
+*.py[cod]
+*$py.class
+*.pyd
+.Python
+
+# Distribution / packaging
+*.egg-info/
+dist/
+build/
+*.egg
+.eggs/
+
+# =============================================================================
+# Virtual environments / Conda
+# =============================================================================
+.env
+.venv/
+venv/
+env/
+ENV/
+conda-env/
+*.conda
+
+# =============================================================================
+# IDE / Editor
+# =============================================================================
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# =============================================================================
+# OS
+# =============================================================================
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# =============================================================================
+# Logs & temp files
+# =============================================================================
+*.log
+*.tmp
+*.bak
+
+# =============================================================================
+# Jupyter
+# =============================================================================
+.ipynb_checkpoints/
+*.ipynb
+
+# =============================================================================
+# Claude Code
+# =============================================================================
+CLAUDE.md
+/.claude
+
+# =============================================================================
+# Notes
+# -------
+# Tracked intentionally:
+#   project_folder/params.json                  — example FRET calibration parameters
+#   project_folder/images/genotype_*/\.gitkeep  — folder scaffolding
+#   napari_pipeline/Fret_LUT/                   — FRET force lookup table
+# User project folders live outside this repo entirely.
+# classifier.pkl is excluded (too large for git).
+# =============================================================================

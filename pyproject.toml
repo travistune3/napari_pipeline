@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=64", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "napari_pipeline"
+version = "0.1.0"
+description = "napari-based FRET / ECM / cell segmentation pipeline"
+requires-python = ">=3.10,<3.13"
+dependencies = [
+    "napari[all]>=0.5",
+    "numpy",
+    "scipy",
+    "scikit-image",
+    "scikit-learn",
+    "joblib",
+    "tifffile",
+    "pandas",
+    "matplotlib",
+    "fastfilters2 @ git+https://github.com/ilastik/fastfilters2",
+]
+
+[project.optional-dependencies]
+analysis = [
+    "skan",
+    "astropy",
+]
+
+[project.scripts]
+napari-pipeline = "napari_pipeline.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["napari_pipeline*"]

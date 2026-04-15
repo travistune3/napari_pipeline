@@ -1,2 +1,3 @@
-# Auto detect text files and perform LF normalization
-* text=auto
+# Store and check out everything with LF regardless of platform
+# (repo is primarily edited from WSL; Windows tools must not rewrite to CRLF).
+* text=auto eol=lf

@@ -1,0 +1,9 @@
+{
+  "abt": 0.05338,
+  "dbt": 0.3769,
+  "G": 1.725,
+  "venus_thres": 100,
+  "leave_neg": false,
+  "background_subtract": true,
+  "projection_method": "per_slice"
+}

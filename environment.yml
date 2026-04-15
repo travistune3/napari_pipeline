@@ -1,0 +1,20 @@
+name: napari_pipeline
+channels:
+  - conda-forge
+  - defaults
+dependencies:
+  - python=3.12
+  - pip
+  - pip:
+    - napari[all]>=0.5
+    - numpy
+    - scipy
+    - scikit-image
+    - scikit-learn
+    - joblib
+    - tifffile
+    - pandas
+    - matplotlib
+    - git+https://github.com/ilastik/fastfilters2
+    - skan
+    - astropy
