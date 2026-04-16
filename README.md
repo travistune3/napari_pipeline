@@ -30,8 +30,8 @@ my_experiment/
         I61Q/
             img003.tif
     output/          ← created automatically
-    params.json      ← saved by the pipeline
-    classifier.pkl   ← saved by the pipeline (not included — you train your own)
+    params.json      ← save your params after first time
+    classifier.pkl   ← saved the classifier you train
 ```
 
 TIF files should be z-stacks shaped (Z, channel, Height, Width). Channel order: Clover (donor), FRET, mRuby2 (acceptor), Collagen, Actinin. You can have any number of genotype subfolders.
@@ -40,14 +40,12 @@ TIF files should be z-stacks shaped (Z, channel, Height, Width). Channel order: 
 
 ## Running
 
-From your project folder:
-
 conda activate napari_pipeline
 cd /path/to/my_experiment
 napari-pipeline
 
 
-Or run it from anywhere and click **Browse** in the UI to point it at your experiment folder.
+Click **Browse** in the UI top right to point it at your experiment folder.
 
 ---
 
