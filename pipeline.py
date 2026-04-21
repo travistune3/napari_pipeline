@@ -30,10 +30,6 @@ if sys.platform.startswith('linux'):
     os.environ['QT_AUTO_SCREEN_SCALE_FACTOR'] = '0'
     os.environ['QT_SCALE_FACTOR'] = '1'
 
-# fastfilters has no Python 3.13 build; inject our fastfilters2-backed shim
-from napari_pipeline import fastfilters_compat as _ff_compat
-sys.modules['fastfilters'] = _ff_compat
-
 import numpy as np
 import tifffile
 import napari
