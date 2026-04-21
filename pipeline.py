@@ -42,17 +42,13 @@ from napari.qt.threading import thread_worker
 from qtpy.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QTabWidget, QLabel,
     QPushButton, QComboBox, QSpinBox, QDoubleSpinBox, QCheckBox,
-    QGroupBox, QFormLayout, QRadioButton, QButtonGroup,
+    QGroupBox, QFormLayout,
     QListWidget, QListWidgetItem, QProgressBar, QFileDialog,
     QSlider, QLineEdit,
 )
 from qtpy.QtCore import Qt, QTimer
 
-from napari_pipeline.fret import (
-    load_force_lut,
-    CH_CLOVER, CH_FRET, CH_RUBY, CH_COLLAGEN, CH_ACTININ,
-    CHANNEL_NAMES,
-)
+from napari_pipeline.fret import load_force_lut
 from napari_pipeline.projection import project_channels
 from napari_pipeline.segmentation import postprocess_pipeline
 from napari_pipeline.pixel_classifier import (

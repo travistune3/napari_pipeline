@@ -17,7 +17,6 @@ dependencies = [
     "tifffile",
     "pandas",
     "matplotlib",
-    "fastfilters2 @ git+https://github.com/ilastik/fastfilters2",
 ]
 
 [project.optional-dependencies]

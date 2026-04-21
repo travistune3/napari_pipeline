@@ -82,6 +82,8 @@ def _features_for_channel_2d(img, sigma_um):
     H, W = img.shape
     out = np.empty((H, W, _N_PER_SCALE_2D), dtype=np.float32)
 
+    s2 = sigma_px ** 2  # scale normalization for second-derivative features
+
     g1 = gaussian_filter(img, sigma_px)
     out[..., 0] = g1
 
@@ -89,21 +91,21 @@ def _features_for_channel_2d(img, sigma_um):
     gx = gaussian_filter(img, sigma_px, order=[0, 1])
     out[..., 1] = np.sqrt(gy**2 + gx**2)
 
-    out[..., 2] = gaussian_laplace(img, sigma_px)
+    out[..., 2] = gaussian_laplace(img, sigma_px) * s2
 
     # DoG: difference between sigma and sigma*sqrt(2) — bandpass, good for blobs
     out[..., 3] = g1 - gaussian_filter(img, sigma_px * 1.414)
 
-    Hyy = gaussian_filter(img, sigma_px, order=[2, 0])
-    Hyx = gaussian_filter(img, sigma_px, order=[1, 1])
-    Hxx = gaussian_filter(img, sigma_px, order=[0, 2])
+    Hyy = gaussian_filter(img, sigma_px, order=[2, 0]) * s2
+    Hyx = gaussian_filter(img, sigma_px, order=[1, 1]) * s2
+    Hxx = gaussian_filter(img, sigma_px, order=[0, 2]) * s2
     hess_eigs = hessian_matrix_eigvals([Hyy, Hyx, Hxx])
     out[..., 4] = hess_eigs[0]
     out[..., 5] = hess_eigs[1]
 
-    Syy = gaussian_filter(gy * gy, sigma_px)
-    Syx = gaussian_filter(gy * gx, sigma_px)
-    Sxx = gaussian_filter(gx * gx, sigma_px)
+    Syy = gaussian_filter(gy * gy, sigma_px) * s2
+    Syx = gaussian_filter(gy * gx, sigma_px) * s2
+    Sxx = gaussian_filter(gx * gx, sigma_px) * s2
     st_eigs = structure_tensor_eigenvalues([Syy, Syx, Sxx])
     out[..., 6] = st_eigs[0]
     out[..., 7] = st_eigs[1]
@@ -232,7 +234,7 @@ class PixelClassifier:
     clf.save('model.pkl')
     """
 
-    _VERSION = 10   # 10 = adhesion-proba stacked into cell features (118 total); force required for adhesion
+    _VERSION = 11   # 11 = σ² normalization on LoG, Hessian, structure tensor features
 
     def __init__(self):
         self._rfs = {name: RandomForestClassifier(
@@ -611,10 +613,10 @@ class PixelClassifier:
         payload = joblib.load(str(path))
         version = payload.get('version', 1)
 
-        if version != 10:
+        if version != 11:
             raise ValueError(
                 f"Model at '{path}' is version {version}. "
-                f"Version 10 (adhesion-proba stacked into cell features) is required — please retrain."
+                f"Version 11 (σ² normalized features) is required — please retrain."
             )
 
         clf = cls()

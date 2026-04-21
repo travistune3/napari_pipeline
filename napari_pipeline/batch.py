@@ -15,7 +15,6 @@ import tifffile
 from pathlib import Path
 from concurrent.futures import ProcessPoolExecutor, as_completed
 
-from .fret import load_force_lut, CHANNEL_NAMES
 from .projection import project_channels
 from .segmentation import postprocess_pipeline
 from .pixel_classifier import PixelClassifier

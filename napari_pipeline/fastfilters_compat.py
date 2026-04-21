@@ -1,49 +1,53 @@
 # -*- coding: utf-8 -*-
 """
-fastfilters compatibility shim using fastfilters2.
+fastfilters compatibility shim using scipy / skimage.
 
-ilastik-napari imports `fastfilters` for its feature computation, but fastfilters
-has no Python 3.13 build. fastfilters2 (conda-forge) computes the same features
-via a single compute_filters(image, scale) call that returns 7 feature maps:
-  [0] Gaussian smoothing
-  [1] Gaussian gradient magnitude
-  [2] Laplacian of Gaussian
-  [3] Hessian eigenvalue 1 (larger)
-  [4] Hessian eigenvalue 2 (smaller)
-  [5] Structure tensor eigenvalue 1 (larger)
-  [6] Structure tensor eigenvalue 2 (smaller)
+ilastik-napari imports `fastfilters` for its feature computation. This module
+implements the same API using scipy.ndimage (already a dependency), so no
+compiled C extension is required.
 
-This module is injected into sys.modules['fastfilters'] in pipeline.py before
-ilastik.napari is imported, so no installed packages are modified.
+Injected into sys.modules['fastfilters'] in pipeline.py before ilastik.napari
+is imported.
 """
 
 import numpy as np
-import fastfilters2 as _ff2
+from scipy.ndimage import gaussian_filter, gaussian_gradient_magnitude, gaussian_laplace
 
 
-def _compute(X, scale):
-    return _ff2.compute_filters(np.asarray(X, dtype=np.float32), float(scale))
+def _eig2d(Mxx, Mxy, Myy):
+    """Eigenvalues of a symmetric 2x2 matrix field, larger eigenvalue first."""
+    trace = Mxx + Myy
+    disc = np.sqrt(np.maximum((Mxx - Myy) ** 2 + 4 * Mxy ** 2, 0))
+    return (trace + disc) / 2, (trace - disc) / 2
 
 
 def gaussianSmoothing(X, sigma):
-    return _compute(X, sigma)[0]
+    return gaussian_filter(np.asarray(X, dtype=np.float32), sigma)
 
 
 def gaussianGradientMagnitude(X, sigma):
-    return _compute(X, sigma)[1]
+    return gaussian_gradient_magnitude(np.asarray(X, dtype=np.float32), sigma)
 
 
 def laplacianOfGaussian(X, scale):
-    return _compute(X, scale)[2]
+    return gaussian_laplace(np.asarray(X, dtype=np.float32), scale)
 
 
 def hessianOfGaussianEigenvalues(X, scale):
-    r = _compute(X, scale)
-    # fastfilters returns (H, W, 2) — stack eigenvalues on last axis
-    return np.stack([r[3], r[4]], axis=-1)
+    X = np.asarray(X, dtype=np.float32)
+    Hxx = gaussian_filter(X, scale, order=[0, 2])
+    Hxy = gaussian_filter(X, scale, order=[1, 1])
+    Hyy = gaussian_filter(X, scale, order=[2, 0])
+    lam1, lam2 = _eig2d(Hxx, Hxy, Hyy)
+    return np.stack([lam1, lam2], axis=-1)
 
 
 def structureTensorEigenvalues(X, innerScale, outerScale):
-    # fastfilters2 uses outerScale as the smoothing scale for the tensor
-    r = _compute(X, outerScale)
-    return np.stack([r[5], r[6]], axis=-1)
+    X = np.asarray(X, dtype=np.float32)
+    Gx = gaussian_filter(X, innerScale, order=[0, 1])
+    Gy = gaussian_filter(X, innerScale, order=[1, 0])
+    Sxx = gaussian_filter(Gx * Gx, outerScale)
+    Sxy = gaussian_filter(Gx * Gy, outerScale)
+    Syy = gaussian_filter(Gy * Gy, outerScale)
+    lam1, lam2 = _eig2d(Sxx, Sxy, Syy)
+    return np.stack([lam1, lam2], axis=-1)

@@ -7,7 +7,6 @@ and force lookup.  Projection logic lives in projection.py.
 """
 
 import numpy as np
-from pathlib import Path
 
 # Channel indices in raw z-stack (Z, 5, H, W)
 CH_CLOVER = 0    # donor (idd)

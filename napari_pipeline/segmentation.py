@@ -10,7 +10,7 @@ import numpy as np
 import scipy.ndimage
 from skimage.measure import label, regionprops
 from skimage.morphology import skeletonize, binary_closing, disk
-from skimage.segmentation import watershed, relabel_sequential
+from skimage.segmentation import relabel_sequential
 
 
 def compute_force_intensity(force_raw, adhesion_labels):
