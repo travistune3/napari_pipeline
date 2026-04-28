@@ -19,7 +19,7 @@ pip install -e .
 
 ## Setting up your project folder
 
-The repo includes a `project_folder/` as a starting template. Copy it, rename the genotype subfolders, and put your .tif files in them:
+The repo includes a `project_folder/` as a starting template. You can copy it, rename the genotype subfolders, and put your .tif files in them:
 
 ```
 my_experiment/
@@ -34,7 +34,63 @@ my_experiment/
     classifier.pkl   ← saved the classifier you train
 ```
 
-TIF files should be z-stacks shaped (Z, channel, Height, Width). Channel order: Clover (donor), FRET, mRuby2 (acceptor), Collagen, Actinin. You can have any number of genotype subfolders.
+TIF files should be z-stacks shaped (Z, channel, Height, Width). You can have any number of genotype subfolders.
+
+---
+
+## Channel layout
+
+The pipeline needs to know which channel index corresponds to each role. This is set in the **Channel Configuration** section of the FRET tab and saved to `params.json`.
+
+### What the channels are
+
+The FRET biosensor uses two fluorescent proteins (Clover and mRuby2) linked by a molecular spring inside the cell. Force stretches the spring, reducing energy transfer between them.
+
+| Channel | Role |
+|---------|----- |
+| Clover  | donor — directly excited |
+| FRET 	  | sensitized emission — energy transferred to Ruby |
+| Ruby    | acceptor — direct excitation, used as reference |
+| ECM     | collagen/ECM structural channel |
+| Actinin | cell body marker |
+| Nuclei  | nuclear stain (optional) |
+
+If you don't have a dedicated ECM channel you can mark the ECM channel as being the Clover channel. 
+
+### Dataset 1 
+
+```
+Channel 0: Clover
+Channel 1: FRET
+Channel 2: mRuby2
+Channel 3: Collagen (ECM)
+Channel 4: Actinin
+```
+
+ECM is real collagen → leave "ECM is real collagen" checked.
+
+### Dataset 2 
+
+```
+Channel 0: Clover
+Channel 1: FRET
+Channel 2: mRuby2
+Channel 3: Nuclei
+Channel 4: Actinin
+```
+
+No dedicated ECM channel — set ECM channel to 0 (Clover as proxy) and **uncheck** "ECM is real collagen". Set Nuclei channel to 3. The pipeline will use nuclei for cell segmentation and disable collagen-guided suppression.
+
+### FRET tab fields
+
+- **abt** — acceptor bleedthrough: how much Ruby signal leaks into the FRET detector under green excitation
+- **dbt** — donor bleedthrough: how much Clover signal leaks into the FRET detector
+- **G** — G factor: instrument calibration constant relating corrected FRET to donor intensity
+- **Venus threshold** — minimum Ruby intensity; pixels below this are excluded (no reliable FRET)
+- **Leave negative** — if checked, negative efficiency values are kept rather than clipped to 0
+- **Background subtract** — subtract the mode intensity from each channel before FRET correction
+- **ECM is real collagen** — uncheck when the ECM channel is a proxy (disables collagen-guided suppression)
+- **Z sharpness trim** — drop blurry leading/trailing Z slices before projection (useful for thick fibroblast stacks)
 
 ---
 
@@ -51,7 +107,7 @@ Click **Browse** in the UI top right to point it at your experiment folder.
 
 ## First time through
 
-1. **FRET tab** — set your bleedthrough/G-factor values and click **Save Parameters**
+1. **FRET tab** — set your bleedthrough/G-factor values and channel layout, then click **Save Parameters**
 2. **Segmentation tab** — click **Start Review Session**, paint a few dozen example pixels per class on a handful of images, then click **Train Now**
 3. Check the prediction overlays; add more annotations and retrain if anything looks wrong, then click **Save Model**
 4. **Batch tab** — confirm the file list looks right, click **Run Batch**

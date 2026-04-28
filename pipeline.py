@@ -210,6 +210,47 @@ class FretTab(QWidget):
         fret_layout.addRow(param_row)
 
         layout.addWidget(fret_group)
+
+        # -- Channel Configuration --
+        ch_group = QGroupBox("Channel Configuration")
+        ch_layout = QFormLayout(ch_group)
+
+        def _ch_spin(default, allow_absent=False):
+            s = QSpinBox()
+            s.setRange(-1 if allow_absent else 0, 9)
+            s.setValue(default)
+            return s
+
+        self.clover_spin   = _ch_spin(0)
+        self.fret_spin     = _ch_spin(1)
+        self.ruby_spin     = _ch_spin(2)
+        self.ecm_spin      = _ch_spin(3)
+        self.actinin_spin  = _ch_spin(4)
+        self.nuclei_spin   = _ch_spin(-1, allow_absent=True)
+        self.nuclei_spin.setToolTip("-1 = no nuclei channel")
+
+        ch_layout.addRow("Clover channel:", self.clover_spin)
+        ch_layout.addRow("FRET channel:", self.fret_spin)
+        ch_layout.addRow("Ruby channel:", self.ruby_spin)
+        ch_layout.addRow("ECM channel:", self.ecm_spin)
+        ch_layout.addRow("Actinin channel:", self.actinin_spin)
+        ch_layout.addRow("Nuclei channel (-1=none):", self.nuclei_spin)
+
+        self.ecm_is_real_cb = QCheckBox()
+        self.ecm_is_real_cb.setChecked(True)
+        self.ecm_is_real_cb.setToolTip(
+            "Uncheck when ECM channel is a proxy (e.g. FRET bleedthrough). "
+            "Disables collagen-guided suppression.")
+        ch_layout.addRow("ECM is real collagen:", self.ecm_is_real_cb)
+
+        self.z_sharpness_trim_cb = QCheckBox()
+        self.z_sharpness_trim_cb.setChecked(False)
+        self.z_sharpness_trim_cb.setToolTip(
+            "Drop leading/trailing Z slices with low Laplacian variance "
+            "before projection (removes blurry edges in thick stacks).")
+        ch_layout.addRow("Z sharpness trim:", self.z_sharpness_trim_cb)
+
+        layout.addWidget(ch_group)
         layout.addStretch()
 
     def _get_fret_params(self):
@@ -221,9 +262,24 @@ class FretTab(QWidget):
             'leave_neg': self.leave_neg_cb.isChecked(),
         }
 
+    def get_channel_map(self):
+        """Return current channel-index dict from UI spinboxes."""
+        nuc = self.nuclei_spin.value()
+        return {
+            'clover':      self.clover_spin.value(),
+            'fret':        self.fret_spin.value(),
+            'ruby':        self.ruby_spin.value(),
+            'ecm':         self.ecm_spin.value(),
+            'ecm_is_real': self.ecm_is_real_cb.isChecked(),
+            'actinin':     self.actinin_spin.value(),
+            'nuclei':      None if nuc < 0 else nuc,
+        }
+
     def _save_params(self):
         params = self._get_fret_params()
         params['background_subtract'] = self.bg_sub_cb.isChecked()
+        params['channels'] = self.get_channel_map()
+        params['z_sharpness_trim'] = self.z_sharpness_trim_cb.isChecked()
         if self._get_extra_params_fn is not None:
             params.update(self._get_extra_params_fn())
         with open(self._params_path, 'w') as f:
@@ -242,6 +298,17 @@ class FretTab(QWidget):
         self.venus_spin.setValue(params.get('venus_thres', 1000))
         self.leave_neg_cb.setChecked(params.get('leave_neg', False))
         self.bg_sub_cb.setChecked(params.get('background_subtract', True))
+        ch = params.get('channels', {})
+        if ch:
+            self.clover_spin.setValue(ch.get('clover', 0))
+            self.fret_spin.setValue(ch.get('fret', 1))
+            self.ruby_spin.setValue(ch.get('ruby', 2))
+            self.ecm_spin.setValue(ch.get('ecm', 3))
+            self.actinin_spin.setValue(ch.get('actinin', 4))
+            nuc = ch.get('nuclei', None)
+            self.nuclei_spin.setValue(-1 if nuc is None else nuc)
+            self.ecm_is_real_cb.setChecked(ch.get('ecm_is_real', True))
+        self.z_sharpness_trim_cb.setChecked(params.get('z_sharpness_trim', False))
         if self._apply_extra_params_fn is not None:
             self._apply_extra_params_fn(params)
         self.viewer.status = "Parameters loaded"
@@ -606,6 +673,8 @@ class SegmentTab(QWidget):
         actin_filter, filter_params = self._get_actin_filter()
         post_correction   = self.post_correction_cb.isChecked()
         collagen_suppress = self.collagen_suppress_cb.isChecked()
+        channel_map       = self.fret_tab.get_channel_map()
+        z_sharpness_trim  = self.fret_tab.z_sharpness_trim_cb.isChecked()
 
         @thread_worker
         def _do_load():
@@ -614,17 +683,22 @@ class SegmentTab(QWidget):
                                       actin_filter=actin_filter,
                                       filter_params=filter_params,
                                       apply_post_correction=post_correction,
-                                      collagen_suppress=collagen_suppress)
+                                      collagen_suppress=collagen_suppress,
+                                      channel_map=channel_map,
+                                      z_sharpness_trim=z_sharpness_trim)
             col   = result['collagen'].astype(np.float32)
             actin = result['actinin'].astype(np.float32)
-            classifier.add_volume(new_key, col, actin, force_2d=result['force'])
-            return stack, result, col, actin
+            nuclei = result.get('nuclei')
+            nuclei = nuclei.astype(np.float32) if nuclei is not None else None
+            classifier.add_volume(new_key, col, actin,
+                                  nuclei_2d=nuclei, force_2d=result['force'])
+            return stack, result, col, actin, nuclei
 
         worker = _do_load()
 
         def _on_done(payload):
             try:
-                stack, result, col, actin = payload
+                stack, result, col, actin, nuclei = payload
                 self.load_btn.setEnabled(True)
                 self.load_btn.setText("Load && Project")
 
@@ -634,6 +708,8 @@ class SegmentTab(QWidget):
                 self.state.genotype = filepath.parent.name
                 self.state.raw_stack = stack
                 self.state.projected = {'collagen': col, 'actinin': actin}
+                if nuclei is not None:
+                    self.state.projected['nuclei'] = nuclei
                 self.state.fc = result['fc']
                 self.state.eff = result['eff']
                 self.state.force = result['force']
@@ -654,6 +730,11 @@ class SegmentTab(QWidget):
                         self.viewer, name, data,
                         colormap=cmap, blending='additive', visible=True)
 
+                if nuclei is not None:
+                    _ensure_image_layer(
+                        self.viewer, 'Nuclei', nuclei,
+                        colormap='blue', blending='additive', visible=True)
+
                 # FRET results
                 _ensure_image_layer(
                     self.viewer, 'Force', result['force'].astype(np.float32),
@@ -667,7 +748,9 @@ class SegmentTab(QWidget):
                 # Show predictions if classifier is trained
                 if self.classifier.is_trained:
                     pred = self.classifier.predict(
-                        col, actin, force_2d=self.state.force,
+                        col, actin,
+                        nuclei_2d=self.state.projected.get('nuclei'),
+                        force_2d=self.state.force,
                         path_key=new_key)
                     self._show_predictions(pred)
 
@@ -765,6 +848,8 @@ class SegmentTab(QWidget):
         actin_filter, filter_params = self._get_actin_filter()
         post_correction   = self.post_correction_cb.isChecked()
         collagen_suppress = self.collagen_suppress_cb.isChecked()
+        channel_map       = self.fret_tab.get_channel_map()
+        z_sharpness_trim  = self.fret_tab.z_sharpness_trim_cb.isChecked()
 
         self.review_next_btn.setEnabled(False)
         self.review_prev_btn.setEnabled(False)
@@ -777,19 +862,25 @@ class SegmentTab(QWidget):
                                       actin_filter=actin_filter,
                                       filter_params=filter_params,
                                       apply_post_correction=post_correction,
-                                      collagen_suppress=collagen_suppress)
+                                      collagen_suppress=collagen_suppress,
+                                      channel_map=channel_map,
+                                      z_sharpness_trim=z_sharpness_trim)
             col_2d   = result['collagen'].astype(np.float32)
             actin_2d = result['actinin'].astype(np.float32)
+            nuclei_2d = result.get('nuclei')
+            nuclei_2d = nuclei_2d.astype(np.float32) if nuclei_2d is not None else None
             classifier.add_volume(new_key, col_2d, actin_2d,
-                                  force_2d=result['force'])
-            return stack, result, col_2d, actin_2d
+                                  nuclei_2d=nuclei_2d, force_2d=result['force'])
+            return stack, result, col_2d, actin_2d, nuclei_2d
 
         worker = _do_review_load()
 
         def _on_done(payload):
-            stack, result, col_2d, actin_2d = payload
+            stack, result, col_2d, actin_2d, nuclei_2d = payload
             self.state.raw_stack = stack
             self.state.projected = {'collagen': col_2d, 'actinin': actin_2d}
+            if nuclei_2d is not None:
+                self.state.projected['nuclei'] = nuclei_2d
             self.state.force = result['force']
 
             _, _, H, W = stack.shape
@@ -802,6 +893,11 @@ class SegmentTab(QWidget):
                     viewer, lname, ldata.astype(np.float32),
                     colormap=cmap, blending='additive', visible=True)
 
+            if nuclei_2d is not None:
+                _ensure_image_layer(
+                    viewer, 'Nuclei', nuclei_2d,
+                    colormap='blue', blending='additive', visible=True)
+
             # Restore or create annotation + prediction layers
             saved_ann = classifier.get_annotations(new_key)
             self._create_all_layers(H, W, saved_ann=saved_ann)
@@ -809,7 +905,9 @@ class SegmentTab(QWidget):
             # Show predictions if trained
             if classifier.is_trained:
                 pred = classifier.predict(
-                    col_2d, actin_2d, force_2d=self.state.force,
+                    col_2d, actin_2d,
+                    nuclei_2d=self.state.projected.get('nuclei'),
+                    force_2d=self.state.force,
                     path_key=new_key)
                 self._show_predictions(pred)
 
@@ -874,6 +972,7 @@ class SegmentTab(QWidget):
         classifier = self.classifier
         col_2d     = self.state.projected['collagen']
         actin_2d   = self.state.projected['actinin']
+        nuclei_2d  = self.state.projected.get('nuclei')
         cur_key    = self._current_file_key
         force_2d   = self.state.force
 
@@ -883,7 +982,8 @@ class SegmentTab(QWidget):
             if not any(result.values()):
                 return result, None
             pred = classifier.predict(
-                col_2d, actin_2d, force_2d=force_2d, path_key=cur_key)
+                col_2d, actin_2d,
+                nuclei_2d=nuclei_2d, force_2d=force_2d, path_key=cur_key)
             return result, pred
 
         worker = _do_train()
@@ -971,6 +1071,7 @@ class SegmentTab(QWidget):
 
         col_2d     = self.state.projected['collagen']
         actin_2d   = self.state.projected['actinin']
+        nuclei_2d  = self.state.projected.get('nuclei')
         actinin    = self.state.projected['actinin']
         collagen   = self.state.projected.get('collagen', np.zeros_like(actinin))
         force      = self.state.force
@@ -985,7 +1086,8 @@ class SegmentTab(QWidget):
         @thread_worker
         def _do_process():
             pred = classifier.predict(
-                col_2d, actin_2d, force_2d=force_2d, path_key=cur_key)
+                col_2d, actin_2d, nuclei_2d=nuclei_2d,
+                force_2d=force_2d, path_key=cur_key)
             return postprocess_pipeline(
                 ecm_pred=pred['ecm'],
                 cell_pred=pred['cell'],
@@ -994,6 +1096,7 @@ class SegmentTab(QWidget):
                 actinin=actinin,
                 collagen=collagen,
                 force=force,
+                nuclei_2d=nuclei_2d,
                 min_cell_area=min_cell_area,
                 min_adhesion_area=min_adh_area,
                 cell_closing_radius=closing_radius,
@@ -1072,7 +1175,9 @@ class SegmentTab(QWidget):
             col_2d   = self.state.projected['collagen']
             actin_2d = self.state.projected['actinin']
             pred = self.classifier.predict(
-                col_2d, actin_2d, force_2d=self.state.force,
+                col_2d, actin_2d,
+                nuclei_2d=self.state.projected.get('nuclei'),
+                force_2d=self.state.force,
                 path_key=self._current_file_key)
             self._show_predictions(pred)
 
@@ -1219,6 +1324,8 @@ class BatchTab(QWidget):
             'collagen_suppress':  st.collagen_suppress_cb.isChecked(),
             **st.fret_tab._get_fret_params(),
             'background_subtract': st.fret_tab.bg_sub_cb.isChecked(),
+            'channel_map':        st.fret_tab.get_channel_map(),
+            'z_sharpness_trim':   st.fret_tab.z_sharpness_trim_cb.isChecked(),
             'seg_model_path': st._model_path,
             'min_cell_area':       st.min_cell_area_spin.value(),
             'min_adhesion_area':   st.min_adhesion_area_spin.value(),

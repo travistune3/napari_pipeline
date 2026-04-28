@@ -18,6 +18,7 @@ from concurrent.futures import ProcessPoolExecutor, as_completed
 from .projection import project_channels
 from .segmentation import postprocess_pipeline
 from .pixel_classifier import PixelClassifier
+from .fret import channel_map_from_params
 
 
 def default_worker_count():
@@ -74,18 +75,22 @@ def _process_one(file_info, params):
         'leave_neg':   params.get('leave_neg', False),
     }
 
+    ch_map = params.get('channel_map') or channel_map_from_params(params)
     projected = project_channels(
         stack, fret_params, lut_eff, lut_force,
         actin_filter=params.get('actin_filter', 'none'),
         filter_params=params.get('filter_params'),
         apply_post_correction=params.get('post_correction', False),
         collagen_suppress=params.get('collagen_suppress', False),
+        channel_map=ch_map,
+        z_sharpness_trim=params.get('z_sharpness_trim', False),
     )
     collagen = projected['collagen']
     actinin  = projected['actinin']
     force    = projected['force']
+    nuclei   = projected.get('nuclei')
 
-    pred = clf.predict(collagen, actinin, force_2d=force)
+    pred = clf.predict(collagen, actinin, nuclei_2d=nuclei, force_2d=force)
 
     pp = postprocess_pipeline(
         ecm_pred=pred['ecm'],
@@ -94,6 +99,7 @@ def _process_one(file_info, params):
         actinin=actinin,
         collagen=collagen,
         force=force,
+        nuclei_2d=nuclei,
         min_cell_area=params.get('min_cell_area', 5000),
         min_adhesion_area=params.get('min_adhesion_area', 15),
         cell_closing_radius=params.get('cell_closing_radius', 5),
@@ -187,16 +193,20 @@ def process_single_file(filepath, params, lut_eff, lut_force, seg_model_path=Non
         'leave_neg': params.get('leave_neg', False),
     }
 
+    ch_map = params.get('channel_map') or channel_map_from_params(params)
     projected = project_channels(
         stack, fret_params, lut_eff, lut_force,
         actin_filter=params.get('actin_filter', 'none'),
         filter_params=params.get('filter_params'),
         apply_post_correction=params.get('post_correction', False),
         collagen_suppress=params.get('collagen_suppress', False),
+        channel_map=ch_map,
+        z_sharpness_trim=params.get('z_sharpness_trim', False),
     )
     collagen = projected['collagen']
     actinin  = projected['actinin']
     force    = projected['force']
+    nuclei   = projected.get('nuclei')
 
     # Segmentation — Random Forest only
     if seg_model_path is None:
@@ -206,7 +216,7 @@ def process_single_file(filepath, params, lut_eff, lut_force, seg_model_path=Non
         )
 
     clf = PixelClassifier.load(seg_model_path)
-    pred = clf.predict(collagen, actinin, force_2d=force)
+    pred = clf.predict(collagen, actinin, nuclei_2d=nuclei, force_2d=force)
 
     pp = postprocess_pipeline(
         ecm_pred=pred['ecm'],
@@ -215,6 +225,7 @@ def process_single_file(filepath, params, lut_eff, lut_force, seg_model_path=Non
         actinin=actinin,
         collagen=collagen,
         force=force,
+        nuclei_2d=nuclei,
         min_cell_area=params.get('min_cell_area', 5000),
         min_adhesion_area=params.get('min_adhesion_area', 15),
         cell_closing_radius=params.get('cell_closing_radius', 5),

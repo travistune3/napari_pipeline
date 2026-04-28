@@ -7,6 +7,7 @@ output/*
 !output/.gitkeep
 notebooks/
 old_segmentation/
+2nd_project/
 project_folder/classifier.pkl
 project_folder/images/**/*.tif
 project_folder/output/*

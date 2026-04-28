@@ -18,6 +18,26 @@ CH_ACTININ = 4   # cell bodies
 CHANNEL_NAMES = ['clover', 'fret', 'ruby', 'collagen', 'actinin']
 
 
+def default_channel_map():
+    """Return channel-index dict matching dataset-1 (cardiomyocytes) layout."""
+    return {
+        'clover':      CH_CLOVER,
+        'fret':        CH_FRET,
+        'ruby':        CH_RUBY,
+        'ecm':         CH_COLLAGEN,
+        'ecm_is_real': True,
+        'actinin':     CH_ACTININ,
+        'nuclei':      None,
+    }
+
+
+def channel_map_from_params(params):
+    """Build a channel-map dict from a params dict, falling back to defaults."""
+    result = default_channel_map()
+    result.update(params.get('channels', {}))
+    return result
+
+
 def load_force_lut(path):
     """
     Load the 2-column whitespace-separated force lookup table.

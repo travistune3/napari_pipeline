@@ -234,7 +234,7 @@ class PixelClassifier:
     clf.save('model.pkl')
     """
 
-    _VERSION = 11   # 11 = σ² normalization on LoG, Hessian, structure tensor features
+    _VERSION = 12   # 12 = optional nuclei channel for cell features
 
     def __init__(self):
         self._rfs = {name: RandomForestClassifier(
@@ -245,7 +245,7 @@ class PixelClassifier:
         self._force_threshold: float = 0.0
         self._force_top_percentile: float = 100.0
         self._min_force_size: int = 0
-        self._volumes:     dict = {}   # key -> (col_2d, actin_2d, force_2d|None)
+        self._volumes:     dict = {}   # key -> (col_2d, actin_2d, force_2d|None, nuclei_2d|None)
         self._annotations: dict = {}   # key -> (H, W, 4) uint8 multi-hot
         self._feat_cache:  dict = {}   # f"{key}:{class_name}" -> flat features
         self._feat_cache_order: list = []
@@ -255,15 +255,21 @@ class PixelClassifier:
     # Volume store
     # ------------------------------------------------------------------
 
-    def add_volume(self, path_key, col_2d, actin_2d, force_2d=None):
-        """Store 2-D (H, W) channel arrays and optional force map."""
+    @property
+    def has_nuclei(self):
+        """True if any stored volume has a nuclei channel."""
+        return any(v[3] is not None for v in self._volumes.values())
+
+    def add_volume(self, path_key, col_2d, actin_2d, nuclei_2d=None, force_2d=None):
+        """Store 2-D (H, W) channel arrays, optional nuclei, and optional force map."""
         key = str(path_key)
-        f2d = (np.asarray(force_2d, dtype=np.float32)
-               if force_2d is not None else None)
+        f2d = (np.asarray(force_2d,   dtype=np.float32) if force_2d   is not None else None)
+        n2d = (np.asarray(nuclei_2d,  dtype=np.float32) if nuclei_2d  is not None else None)
         self._volumes[key] = (
             np.asarray(col_2d,   dtype=np.float32),
             np.asarray(actin_2d, dtype=np.float32),
             f2d,
+            n2d,
         )
         # Invalidate all class cache entries for this volume
         for name in CLASS_NAMES:
@@ -281,7 +287,7 @@ class PixelClassifier:
             self._feat_cache_order.append(cache_key)
             return self._feat_cache[cache_key]
 
-        col_2d, actin_2d, force_2d = self._volumes[key]
+        col_2d, actin_2d, force_2d, nuclei_2d = self._volumes[key]
 
         import time
         print(f"[PixelClassifier] Computing 2D features for {key} / {class_name} ...")
@@ -292,14 +298,14 @@ class PixelClassifier:
             flat = feats.reshape(-1, feats.shape[-1]).astype(np.float32)
             del feats
         elif class_name == 'cell':
-            # Collagen + actinin (112 features), then stack 6 features derived
-            # from the trained adhesion RF's predict_proba — gives cell RF a
-            # learned view of adhesion localization it would otherwise miss.
+            # Primary channel: nuclei when available (fibroblasts), else collagen.
+            # Both paths produce 112 features so the total stays at 118.
             if 'adhesion' not in self._trained_classes:
                 raise RuntimeError(
                     "cell features require adhesion RF to be trained first; "
                     "provide adhesion annotations and train adhesion before cell")
-            base = compute_features_2d(col_2d, actin_2d)
+            cell_ch0 = nuclei_2d if nuclei_2d is not None else col_2d
+            base = compute_features_2d(cell_ch0, actin_2d)
             adh_flat = self._get_features(key, 'adhesion')
             proba_flat = self._rfs['adhesion'].predict_proba(adh_flat)[:, 1]
             H, W = col_2d.shape
@@ -511,13 +517,15 @@ class PixelClassifier:
     # Prediction
     # ------------------------------------------------------------------
 
-    def predict(self, col_2d, actin_2d, force_2d=None, path_key=None):
+    def predict(self, col_2d, actin_2d, nuclei_2d=None, force_2d=None, path_key=None):
         """
         Predict per-class binary masks for a 2-D image pair.
 
         Parameters
         ----------
         col_2d, actin_2d : (H, W) array-like
+        nuclei_2d : (H, W) array-like, optional
+            Nuclear stain projection for cell features (fibroblast datasets).
         force_2d : (H, W) array-like, optional
             FRET force map for adhesion features.
         path_key : str, optional
@@ -561,7 +569,9 @@ class PixelClassifier:
                     raise RuntimeError(
                         "cell prediction requires adhesion RF to be trained "
                         "(cell features stack adhesion-proba channels)")
-                base = compute_features_2d(col, actin)
+                cell_ch0 = (np.asarray(nuclei_2d, dtype=np.float32)
+                            if nuclei_2d is not None else col)
+                base = compute_features_2d(cell_ch0, actin)
                 adh_flat = _features_for('adhesion')
                 proba_flat = self._rfs['adhesion'].predict_proba(adh_flat)[:, 1]
                 proba_2d = proba_flat.reshape(H, W).astype(np.float32)
@@ -602,6 +612,7 @@ class PixelClassifier:
             'force_threshold':       self._force_threshold,
             'force_top_percentile':  self._force_top_percentile,
             'min_force_size':        self._min_force_size,
+            'has_nuclei':         self.has_nuclei,
             'annotations':        self._annotations,
             'volumes':            self._volumes,
         }, str(path))
@@ -613,10 +624,10 @@ class PixelClassifier:
         payload = joblib.load(str(path))
         version = payload.get('version', 1)
 
-        if version != 11:
+        if version != 12:
             raise ValueError(
                 f"Model at '{path}' is version {version}. "
-                f"Version 11 (σ² normalized features) is required — please retrain."
+                f"Version 12 (nuclei-aware cell features) is required — please retrain."
             )
 
         clf = cls()
@@ -628,5 +639,6 @@ class PixelClassifier:
         clf._annotations        = payload.get('annotations', {})
         clf._volumes            = payload.get('volumes', {})
         print(f"[PixelClassifier] Loaded from {path} "
-              f"(trained: {sorted(clf._trained_classes)})")
+              f"(trained: {sorted(clf._trained_classes)}, "
+              f"has_nuclei: {clf.has_nuclei})")
         return clf

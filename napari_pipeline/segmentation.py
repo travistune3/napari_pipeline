@@ -164,6 +164,43 @@ def _instance_cells(cell_filled, min_cell_area,
     return labels.astype(np.int32)
 
 
+def _instance_cells_nuclear(cell_filled, nuclei_2d, ecm_pred, min_cell_area):
+    """
+    Nuclear-seeded watershed for cell instance segmentation.
+
+    Uses nuclear peaks as watershed seeds so each nucleus generates exactly
+    one cell label.  ECM-contaminated nuclei are suppressed before seeding.
+    Falls back to _instance_cells when no seeds are found.
+    """
+    from scipy.ndimage import gaussian_filter
+    from skimage.feature import peak_local_max
+    from skimage.segmentation import watershed
+
+    nuclei_clean = np.asarray(nuclei_2d, dtype=np.float32) * (ecm_pred == 0)
+    nuclei_smooth = gaussian_filter(nuclei_clean, sigma=3.0)
+
+    coords = peak_local_max(
+        nuclei_smooth, min_distance=20,
+        labels=cell_filled.astype(bool))
+
+    if len(coords) == 0:
+        return _instance_cells(cell_filled, min_cell_area)
+
+    markers = np.zeros(cell_filled.shape, dtype=np.int32)
+    for i, (r, c) in enumerate(coords, start=1):
+        markers[r, c] = i
+
+    dist = scipy.ndimage.distance_transform_edt(cell_filled)
+    labels = watershed(-dist, markers, mask=cell_filled).astype(np.int32)
+
+    for region in regionprops(labels):
+        if region.area < min_cell_area:
+            labels[labels == region.label] = 0
+
+    labels, _, _ = relabel_sequential(labels)
+    return labels.astype(np.int32)
+
+
 def _split_adhesion_branches(blob):
     """
     Split a binary adhesion blob at skeleton branch points.
@@ -241,6 +278,7 @@ def _split_adhesion_branches(blob):
 
 
 def extract_masks(ecm_pred, cell_pred, adhesion_pred,
+                  nuclei_2d=None,
                   min_cell_area=5000,
                   min_adhesion_area=15,
                   cell_closing_radius=5,
@@ -258,6 +296,10 @@ def extract_masks(ecm_pred, cell_pred, adhesion_pred,
         Binary cell prediction.
     adhesion_pred : ndarray (H, W)
         Binary adhesion prediction.
+    nuclei_2d : ndarray (H, W) or None
+        Nuclear stain projection.  When provided, nuclear-seeded watershed
+        is used for cell instance segmentation instead of the dumbbell-split
+        approach.
     min_cell_area : int
         Blobs smaller than this (px²) are removed as cell debris.
     min_adhesion_area : int
@@ -295,12 +337,16 @@ def extract_masks(ecm_pred, cell_pred, adhesion_pred,
     if cell_closing_radius > 0:
         cell_binary = binary_closing(cell_binary, disk(cell_closing_radius))
     cell_filled = scipy.ndimage.binary_fill_holes(cell_binary)
-    cell_labels = _instance_cells(
-        cell_filled, min_cell_area,
-        erode_frac=cell_erode_frac,
-        min_peak_ratio=cell_min_peak_ratio,
-        min_d_max=cell_min_d_max,
-    )
+    if nuclei_2d is not None:
+        cell_labels = _instance_cells_nuclear(
+            cell_filled, nuclei_2d, ecm_pred, min_cell_area)
+    else:
+        cell_labels = _instance_cells(
+            cell_filled, min_cell_area,
+            erode_frac=cell_erode_frac,
+            min_peak_ratio=cell_min_peak_ratio,
+            min_d_max=cell_min_d_max,
+        )
 
     # Adhesions: connected components → remove small regions → split V-junctions
     adh_binary = np.asarray(adhesion_pred > 0, dtype=np.int32)
@@ -372,6 +418,7 @@ def assemble_output(collagen, ecm_mask, ecm_skeleton, actinin,
 
 def postprocess_pipeline(ecm_pred, cell_pred, adhesion_pred,
                          actinin, collagen, force,
+                         nuclei_2d=None,
                          min_cell_area=5000,
                          min_adhesion_area=15,
                          cell_closing_radius=5,
@@ -419,6 +466,7 @@ def postprocess_pipeline(ecm_pred, cell_pred, adhesion_pred,
     """
     masks = extract_masks(
         ecm_pred, cell_pred, adhesion_pred,
+        nuclei_2d=nuclei_2d,
         min_cell_area=min_cell_area,
         min_adhesion_area=min_adhesion_area,
         cell_closing_radius=cell_closing_radius,

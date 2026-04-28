@@ -15,7 +15,7 @@ from skimage.morphology import disk
 
 from .fret import (
     CH_CLOVER, CH_FRET, CH_RUBY, CH_COLLAGEN, CH_ACTININ,
-    background_subtract, fret_correct,
+    background_subtract, fret_correct, default_channel_map,
 )
 
 
@@ -183,16 +183,46 @@ def _collagen_guided_suppress(collagen, actinin,
     return result.astype(np.float32)
 
 
+def trim_z_by_sharpness(stack_zcyx, threshold_fraction=0.2):
+    """
+    Drop leading/trailing Z slices whose Laplacian variance falls below
+    threshold_fraction * max_variance.  Handles blurry edge slices common
+    in thick fibroblast stacks.
+
+    Returns the trimmed stack (unchanged if all slices pass).
+    """
+    from scipy.ndimage import laplace as _laplace
+    n_z = stack_zcyx.shape[0]
+    variances = np.array([
+        float(_laplace(stack_zcyx[z, 0].astype(np.float32)).var())
+        for z in range(n_z)
+    ])
+    max_v = variances.max()
+    if max_v == 0:
+        return stack_zcyx
+    keep_idx = np.where(variances >= threshold_fraction * max_v)[0]
+    if len(keep_idx) == 0:
+        return stack_zcyx
+    z0, z1 = int(keep_idx[0]), int(keep_idx[-1]) + 1
+    n_dropped = n_z - (z1 - z0)
+    if n_dropped > 0:
+        print(f"[Projection] Z sharpness trim: kept {z0}-{z1 - 1} "
+              f"(dropped {n_dropped}/{n_z} slices)")
+    return stack_zcyx[z0:z1]
+
+
 def project_channels(stack_zcyx, fret_params, lut_eff, lut_force,
                      actin_filter='none', filter_params=None,
                      apply_post_correction=False,
-                     collagen_suppress=False):
+                     collagen_suppress=False,
+                     channel_map=None,
+                     z_sharpness_trim=False):
     """
     Full projection pipeline: FRET (per-slice) + smart actinin + sum collagen.
 
     Parameters
     ----------
-    stack_zcyx : (Z, 5, H, W) ndarray
+    stack_zcyx : (Z, C, H, W) ndarray
     fret_params : dict  -- keys: abt, dbt, G, venus_thres, leave_neg
     lut_eff, lut_force : ndarray  -- force lookup table arrays
     actin_filter : str  -- 'none', 'percentile', 'local_otsu', or 'multiotsu'
@@ -202,12 +232,34 @@ def project_channels(stack_zcyx, fret_params, lut_eff, lut_force,
         to catch residual bleed-through not removed by per-slice correction.
     collagen_suppress : bool
         After projection, suppress actinin in bright ECM regions that are not
-        protected by genuine cell signal (high actinin).
+        protected by genuine cell signal (high actinin).  Skipped automatically
+        when channel_map['ecm_is_real'] is False.
+    channel_map : dict or None
+        Channel index mapping.  Keys: 'clover', 'fret', 'ruby', 'ecm',
+        'ecm_is_real', 'actinin', 'nuclei'.  Defaults to dataset-1 layout
+        (CH_CLOVER=0 … CH_ACTININ=4) when None.
+    z_sharpness_trim : bool
+        If True, drop leading/trailing Z slices with low Laplacian variance
+        before projection (removes blurry edges).
 
     Returns
     -------
-    dict with keys 'collagen', 'actinin', 'fc', 'eff', 'force' — all (H,W) float32
+    dict with keys 'collagen', 'actinin', 'fc', 'eff', 'force' — all (H,W) float32.
+    Also includes 'nuclei' (H,W) float32 sum-projection when channel_map['nuclei']
+    is not None.
     """
+    cm = channel_map if channel_map is not None else default_channel_map()
+    ch_clover    = cm['clover']
+    ch_fret      = cm['fret']
+    ch_ruby      = cm['ruby']
+    ch_ecm       = cm['ecm']
+    ch_actin     = cm['actinin']
+    ch_nuclei    = cm.get('nuclei')        # may be None
+    ecm_is_real  = cm.get('ecm_is_real', True)
+
+    if z_sharpness_trim:
+        stack_zcyx = trim_z_by_sharpness(stack_zcyx)
+
     nz = stack_zcyx.shape[0]
     h, w = stack_zcyx.shape[2], stack_zcyx.shape[3]
 
@@ -217,9 +269,9 @@ def project_channels(stack_zcyx, fret_params, lut_eff, lut_force,
 
     for z in range(nz):
         result = fret_correct(
-            background_subtract(stack_zcyx[z, CH_CLOVER]),
-            background_subtract(stack_zcyx[z, CH_FRET]),
-            background_subtract(stack_zcyx[z, CH_RUBY]),
+            background_subtract(stack_zcyx[z, ch_clover]),
+            background_subtract(stack_zcyx[z, ch_fret]),
+            background_subtract(stack_zcyx[z, ch_ruby]),
             lut_eff=lut_eff, lut_force=lut_force,
             **fret_params
         )
@@ -227,8 +279,8 @@ def project_channels(stack_zcyx, fret_params, lut_eff, lut_force,
         eff_vol[z]   = result['eff']
         force_vol[z] = result['force']
 
-    col_zyx   = stack_zcyx[:, CH_COLLAGEN].astype(np.float32)
-    actin_zyx = stack_zcyx[:, CH_ACTININ ].astype(np.float32)
+    col_zyx   = stack_zcyx[:, ch_ecm  ].astype(np.float32)
+    actin_zyx = stack_zcyx[:, ch_actin].astype(np.float32)
 
     collagen = col_zyx.sum(axis=0).astype(np.float32)
     actinin  = project_actinin(col_zyx, actin_zyx, actin_filter, filter_params)
@@ -239,14 +291,18 @@ def project_channels(stack_zcyx, fret_params, lut_eff, lut_force,
             actinin - alpha_2d * collagen, 0, None).astype(np.float32)
         print(f"[Projection] 2-D post-correction alpha={alpha_2d:.4f}")
 
-    if collagen_suppress:
+    if collagen_suppress and ecm_is_real:
         actinin = _collagen_guided_suppress(collagen, actinin)
         print("[Projection] Collagen-guided suppression applied.")
 
-    return {
+    result_dict = {
         'collagen': collagen,
         'actinin':  actinin,
         'fc':       np.max(fc_vol,    axis=0).astype(np.float32),
         'eff':      np.max(eff_vol,   axis=0).astype(np.float32),
         'force':    np.max(force_vol, axis=0).astype(np.float32),
     }
+    if ch_nuclei is not None:
+        result_dict['nuclei'] = (
+            stack_zcyx[:, ch_nuclei].sum(axis=0).astype(np.float32))
+    return result_dict
