@@ -15,6 +15,5 @@ dependencies:
     - tifffile
     - pandas
     - matplotlib
-    - git+https://github.com/ilastik/fastfilters2
     - skan
     - astropy
