@@ -6,7 +6,10 @@ ECM/collagen: simple sum projection.
 Actinin: per-slice alpha bleed-through correction (ECM → actinin) then sum,
          with optional post-filters and 2-D correction passes.
 
-FRET channels (clover/fret/ruby): per-slice FRET correction then max-project.
+FRET channels (clover/fret/ruby): per-slice FRET correction then weighted-mean
+project using the background-subtracted acceptor (ruby) intensity as the weight.
+Pixels with no sensor signal in any slice fall back to zero.
+Max projection is available via fret_projection='max' for comparison.
 """
 
 import numpy as np
@@ -211,12 +214,28 @@ def trim_z_by_sharpness(stack_zcyx, threshold_fraction=0.2):
     return stack_zcyx[z0:z1]
 
 
+def _fret_weighted_mean(vol, weight_vol):
+    """
+    Weighted mean of vol along Z, using weight_vol as per-voxel weights.
+
+    Pixels where the total weight is zero (no sensor signal anywhere in Z)
+    are returned as 0.0 rather than NaN.
+    """
+    total_w = weight_vol.sum(axis=0)
+    with np.errstate(invalid='ignore', divide='ignore'):
+        proj = np.where(total_w > 0,
+                        (vol * weight_vol).sum(axis=0) / total_w,
+                        0.0)
+    return proj.astype(np.float32)
+
+
 def project_channels(stack_zcyx, fret_params, lut_eff, lut_force,
                      actin_filter='none', filter_params=None,
                      apply_post_correction=False,
                      collagen_suppress=False,
                      channel_map=None,
-                     z_sharpness_trim=False):
+                     z_sharpness_trim=False,
+                     fret_projection='weighted_mean'):
     """
     Full projection pipeline: FRET (per-slice) + smart actinin + sum collagen.
 
@@ -241,6 +260,13 @@ def project_channels(stack_zcyx, fret_params, lut_eff, lut_force,
     z_sharpness_trim : bool
         If True, drop leading/trailing Z slices with low Laplacian variance
         before projection (removes blurry edges).
+    fret_projection : str
+        How to collapse the per-slice FRET volumes into 2-D.
+        'weighted_mean' (default) — weighted mean using background-subtracted
+            acceptor (ruby) intensity as the per-voxel weight.  Emphasises
+            slices where the FRET sensor is genuinely present; much less noisy
+            than max projection.
+        'max' — legacy behaviour, take the per-pixel maximum across Z.
 
     Returns
     -------
@@ -254,8 +280,12 @@ def project_channels(stack_zcyx, fret_params, lut_eff, lut_force,
     ch_ruby      = cm['ruby']
     ch_ecm       = cm['ecm']
     ch_actin     = cm['actinin']
-    ch_nuclei    = cm.get('nuclei')        # may be None
+    ch_nuclei    = cm.get('nuclei')
     ecm_is_real  = cm.get('ecm_is_real', True)
+
+    if fret_projection not in ('weighted_mean', 'max'):
+        raise ValueError(f"fret_projection must be 'weighted_mean' or 'max', "
+                         f"got {fret_projection!r}")
 
     if z_sharpness_trim:
         stack_zcyx = trim_z_by_sharpness(stack_zcyx)
@@ -263,21 +293,24 @@ def project_channels(stack_zcyx, fret_params, lut_eff, lut_force,
     nz = stack_zcyx.shape[0]
     h, w = stack_zcyx.shape[2], stack_zcyx.shape[3]
 
-    fc_vol    = np.zeros((nz, h, w), dtype=np.float64)
-    eff_vol   = np.zeros((nz, h, w), dtype=np.float64)
-    force_vol = np.zeros((nz, h, w), dtype=np.float64)
+    fc_vol     = np.zeros((nz, h, w), dtype=np.float64)
+    eff_vol    = np.zeros((nz, h, w), dtype=np.float64)
+    force_vol  = np.zeros((nz, h, w), dtype=np.float64)
+    weight_vol = np.zeros((nz, h, w), dtype=np.float64)
 
     for z in range(nz):
+        iaa = background_subtract(stack_zcyx[z, ch_ruby]).astype(np.float64)
         result = fret_correct(
             background_subtract(stack_zcyx[z, ch_clover]),
             background_subtract(stack_zcyx[z, ch_fret]),
-            background_subtract(stack_zcyx[z, ch_ruby]),
+            iaa,
             lut_eff=lut_eff, lut_force=lut_force,
             **fret_params
         )
-        fc_vol[z]    = result['fc']
-        eff_vol[z]   = result['eff']
-        force_vol[z] = result['force']
+        fc_vol[z]     = result['fc']
+        eff_vol[z]    = result['eff']
+        force_vol[z]  = result['force']
+        weight_vol[z] = np.clip(iaa, 0, None)
 
     col_zyx   = stack_zcyx[:, ch_ecm  ].astype(np.float32)
     actin_zyx = stack_zcyx[:, ch_actin].astype(np.float32)
@@ -295,12 +328,24 @@ def project_channels(stack_zcyx, fret_params, lut_eff, lut_force,
         actinin = _collagen_guided_suppress(collagen, actinin)
         print("[Projection] Collagen-guided suppression applied.")
 
+    if fret_projection == 'weighted_mean':
+        fc_2d    = _fret_weighted_mean(fc_vol,    weight_vol)
+        eff_2d   = _fret_weighted_mean(eff_vol,   weight_vol)
+        force_2d = _fret_weighted_mean(force_vol, weight_vol)
+        print(f"[Projection] FRET weighted-mean projection "
+              f"(weight=ruby, {nz} slices)")
+    else:
+        fc_2d    = np.max(fc_vol,    axis=0).astype(np.float32)
+        eff_2d   = np.max(eff_vol,   axis=0).astype(np.float32)
+        force_2d = np.max(force_vol, axis=0).astype(np.float32)
+        print(f"[Projection] FRET max projection ({nz} slices)")
+
     result_dict = {
         'collagen': collagen,
         'actinin':  actinin,
-        'fc':       np.max(fc_vol,    axis=0).astype(np.float32),
-        'eff':      np.max(eff_vol,   axis=0).astype(np.float32),
-        'force':    np.max(force_vol, axis=0).astype(np.float32),
+        'fc':       fc_2d,
+        'eff':      eff_2d,
+        'force':    force_2d,
     }
     if ch_nuclei is not None:
         result_dict['nuclei'] = (
