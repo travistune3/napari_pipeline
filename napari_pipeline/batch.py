@@ -88,9 +88,10 @@ def _process_one(file_info, params):
     collagen = projected['collagen']
     actinin  = projected['actinin']
     force    = projected['force']
+    clover   = projected['clover']
     nuclei   = projected.get('nuclei')
 
-    pred = clf.predict(collagen, actinin, nuclei_2d=nuclei, force_2d=force)
+    pred = clf.predict(collagen, actinin, nuclei_2d=nuclei, clover_2d=clover)
 
     pp = postprocess_pipeline(
         ecm_pred=pred['ecm'],
@@ -206,6 +207,7 @@ def process_single_file(filepath, params, lut_eff, lut_force, seg_model_path=Non
     collagen = projected['collagen']
     actinin  = projected['actinin']
     force    = projected['force']
+    clover   = projected['clover']
     nuclei   = projected.get('nuclei')
 
     # Segmentation — Random Forest only
@@ -216,7 +218,7 @@ def process_single_file(filepath, params, lut_eff, lut_force, seg_model_path=Non
         )
 
     clf = PixelClassifier.load(seg_model_path)
-    pred = clf.predict(collagen, actinin, nuclei_2d=nuclei, force_2d=force)
+    pred = clf.predict(collagen, actinin, nuclei_2d=nuclei, clover_2d=clover)
 
     pp = postprocess_pipeline(
         ecm_pred=pred['ecm'],

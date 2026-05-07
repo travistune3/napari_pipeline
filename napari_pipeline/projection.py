@@ -293,15 +293,17 @@ def project_channels(stack_zcyx, fret_params, lut_eff, lut_force,
     nz = stack_zcyx.shape[0]
     h, w = stack_zcyx.shape[2], stack_zcyx.shape[3]
 
-    fc_vol     = np.zeros((nz, h, w), dtype=np.float64)
-    eff_vol    = np.zeros((nz, h, w), dtype=np.float64)
-    force_vol  = np.zeros((nz, h, w), dtype=np.float64)
-    weight_vol = np.zeros((nz, h, w), dtype=np.float64)
+    fc_vol      = np.zeros((nz, h, w), dtype=np.float64)
+    eff_vol     = np.zeros((nz, h, w), dtype=np.float64)
+    force_vol   = np.zeros((nz, h, w), dtype=np.float64)
+    weight_vol  = np.zeros((nz, h, w), dtype=np.float64)
+    clover_vol  = np.zeros((nz, h, w), dtype=np.float32)
 
     for z in range(nz):
+        idd = background_subtract(stack_zcyx[z, ch_clover])
         iaa = background_subtract(stack_zcyx[z, ch_ruby]).astype(np.float64)
         result = fret_correct(
-            background_subtract(stack_zcyx[z, ch_clover]),
+            idd,
             background_subtract(stack_zcyx[z, ch_fret]),
             iaa,
             lut_eff=lut_eff, lut_force=lut_force,
@@ -311,6 +313,7 @@ def project_channels(stack_zcyx, fret_params, lut_eff, lut_force,
         eff_vol[z]    = result['eff']
         force_vol[z]  = result['force']
         weight_vol[z] = np.clip(iaa, 0, None)
+        clover_vol[z] = np.clip(idd, 0, None)
 
     col_zyx   = stack_zcyx[:, ch_ecm  ].astype(np.float32)
     actin_zyx = stack_zcyx[:, ch_actin].astype(np.float32)
@@ -329,9 +332,14 @@ def project_channels(stack_zcyx, fret_params, lut_eff, lut_force,
         print("[Projection] Collagen-guided suppression applied.")
 
     if fret_projection == 'weighted_mean':
-        fc_2d    = _fret_weighted_mean(fc_vol,    weight_vol)
-        eff_2d   = _fret_weighted_mean(eff_vol,   weight_vol)
-        force_2d = _fret_weighted_mean(force_vol, weight_vol)
+        fc_2d  = _fret_weighted_mean(fc_vol,  weight_vol)
+        eff_2d = _fret_weighted_mean(eff_vol, weight_vol)
+        # Compute force from projected efficiency (not weighted mean of per-slice
+        # force) to avoid nonlinearity error from averaging through the LUT.
+        force_2d = np.zeros_like(eff_2d)
+        pos = eff_2d > 0
+        if lut_eff is not None and lut_force is not None:
+            force_2d[pos] = np.interp(eff_2d[pos], lut_eff, lut_force)
         print(f"[Projection] FRET weighted-mean projection "
               f"(weight=ruby, {nz} slices)")
     else:
@@ -346,6 +354,7 @@ def project_channels(stack_zcyx, fret_params, lut_eff, lut_force,
         'fc':       fc_2d,
         'eff':      eff_2d,
         'force':    force_2d,
+        'clover':   clover_vol.sum(axis=0).astype(np.float32),
     }
     if ch_nuclei is not None:
         result_dict['nuclei'] = (

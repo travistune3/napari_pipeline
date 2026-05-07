@@ -5,7 +5,7 @@
 Multi-label design: each class has its own binary RF, predictions can overlap.
 Per-class feature channels:
   ECM      — collagen features (56)
-  Adhesion — force features (56)  -- force is mandatory, no fallback
+  Adhesion — clover/donor features (56)  -- clover is mandatory, no fallback
   Cell     — collagen + actinin (112) + adhesion-proba stack (6) = 118
              The adhesion-proba stack is built from the trained adhesion RF's
              predict_proba at scales [5, 10, 20] um (Gaussian + grad-mag each),
@@ -221,16 +221,16 @@ class PixelClassifier:
     Each foreground class (ECM, Cell, Adhesion) gets its own binary RF.
     Per-class feature channels:
       ECM      — collagen (56 features)
-      Adhesion — force only (56 features) — force is mandatory
+      Adhesion — clover/donor (56 features) — clover is mandatory
       Cell     — collagen + actinin (112) + adhesion-proba stack (6) = 118
 
     Typical workflow
     ----------------
     clf = PixelClassifier()
-    clf.add_volume(key, col_2d, actin_2d, force_2d=force)
+    clf.add_volume(key, col_2d, actin_2d, clover_2d=clover)
     clf.add_annotations(key, ann_hw4)    # (H, W, 4) multi-hot
     clf.train()
-    pred = clf.predict(col_2d, actin_2d, force_2d=force)  # {'ecm': (H,W), ...}
+    pred = clf.predict(col_2d, actin_2d, clover_2d=clover)  # {'ecm': (H,W), ...}
     clf.save('model.pkl')
     """
 
@@ -245,7 +245,7 @@ class PixelClassifier:
         self._force_threshold: float = 0.0
         self._force_top_percentile: float = 100.0
         self._min_force_size: int = 0
-        self._volumes:     dict = {}   # key -> (col_2d, actin_2d, force_2d|None, nuclei_2d|None)
+        self._volumes:     dict = {}   # key -> (col_2d, actin_2d, clover_2d|None, nuclei_2d|None)
         self._annotations: dict = {}   # key -> (H, W, 4) uint8 multi-hot
         self._feat_cache:  dict = {}   # f"{key}:{class_name}" -> flat features
         self._feat_cache_order: list = []
@@ -260,15 +260,15 @@ class PixelClassifier:
         """True if any stored volume has a nuclei channel."""
         return any(v[3] is not None for v in self._volumes.values())
 
-    def add_volume(self, path_key, col_2d, actin_2d, nuclei_2d=None, force_2d=None):
-        """Store 2-D (H, W) channel arrays, optional nuclei, and optional force map."""
+    def add_volume(self, path_key, col_2d, actin_2d, nuclei_2d=None, clover_2d=None):
+        """Store 2-D (H, W) channel arrays, optional nuclei, and optional clover map."""
         key = str(path_key)
-        f2d = (np.asarray(force_2d,   dtype=np.float32) if force_2d   is not None else None)
+        c2d = (np.asarray(clover_2d,  dtype=np.float32) if clover_2d  is not None else None)
         n2d = (np.asarray(nuclei_2d,  dtype=np.float32) if nuclei_2d  is not None else None)
         self._volumes[key] = (
             np.asarray(col_2d,   dtype=np.float32),
             np.asarray(actin_2d, dtype=np.float32),
-            f2d,
+            c2d,
             n2d,
         )
         # Invalidate all class cache entries for this volume
@@ -287,7 +287,7 @@ class PixelClassifier:
             self._feat_cache_order.append(cache_key)
             return self._feat_cache[cache_key]
 
-        col_2d, actin_2d, force_2d, nuclei_2d = self._volumes[key]
+        col_2d, actin_2d, clover_2d, nuclei_2d = self._volumes[key]
 
         import time
         print(f"[PixelClassifier] Computing 2D features for {key} / {class_name} ...")
@@ -315,9 +315,9 @@ class PixelClassifier:
             flat = feats.reshape(-1, feats.shape[-1]).astype(np.float32)
             del feats, base, stack
         else:  # adhesion
-            if force_2d is None:
-                raise ValueError(f"adhesion requires force_2d for volume {key}")
-            feats = compute_features_2d_1ch(force_2d)
+            if clover_2d is None:
+                raise ValueError(f"adhesion requires clover_2d for volume {key}")
+            feats = compute_features_2d_1ch(clover_2d)
             flat = feats.reshape(-1, feats.shape[-1]).astype(np.float32)
             del feats
 
@@ -517,7 +517,7 @@ class PixelClassifier:
     # Prediction
     # ------------------------------------------------------------------
 
-    def predict(self, col_2d, actin_2d, nuclei_2d=None, force_2d=None, path_key=None):
+    def predict(self, col_2d, actin_2d, nuclei_2d=None, clover_2d=None, path_key=None):
         """
         Predict per-class binary masks for a 2-D image pair.
 
@@ -526,8 +526,8 @@ class PixelClassifier:
         col_2d, actin_2d : (H, W) array-like
         nuclei_2d : (H, W) array-like, optional
             Nuclear stain projection for cell features (fibroblast datasets).
-        force_2d : (H, W) array-like, optional
-            FRET force map for adhesion features.
+        clover_2d : (H, W) array-like, optional
+            Clover (FRET donor) projection for adhesion features.
         path_key : str, optional
             If the volume was added via add_volume(), cached features reused.
 
@@ -557,11 +557,11 @@ class PixelClassifier:
                 flat_f = feats.reshape(-1, feats.shape[-1]).astype(np.float32)
                 del feats
             elif name == 'adhesion':
-                if force_2d is None:
+                if clover_2d is None:
                     raise ValueError(
-                        "adhesion prediction requires force_2d (no fallback)")
+                        "adhesion prediction requires clover_2d (no fallback)")
                 feats = compute_features_2d_1ch(
-                    np.asarray(force_2d, dtype=np.float32))
+                    np.asarray(clover_2d, dtype=np.float32))
                 flat_f = feats.reshape(-1, feats.shape[-1]).astype(np.float32)
                 del feats
             else:  # cell — needs adhesion proba stack

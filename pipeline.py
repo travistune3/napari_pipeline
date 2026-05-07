@@ -691,7 +691,7 @@ class SegmentTab(QWidget):
             nuclei = result.get('nuclei')
             nuclei = nuclei.astype(np.float32) if nuclei is not None else None
             classifier.add_volume(new_key, col, actin,
-                                  nuclei_2d=nuclei, force_2d=result['force'])
+                                  nuclei_2d=nuclei, clover_2d=result['clover'])
             return stack, result, col, actin, nuclei
 
         worker = _do_load()
@@ -713,6 +713,7 @@ class SegmentTab(QWidget):
                 self.state.fc = result['fc']
                 self.state.eff = result['eff']
                 self.state.force = result['force']
+                self.state.clover = result['clover']
 
                 self.info_label.setText(
                     f"Mouse: {self.state.mouse_id} | "
@@ -750,7 +751,7 @@ class SegmentTab(QWidget):
                     pred = self.classifier.predict(
                         col, actin,
                         nuclei_2d=self.state.projected.get('nuclei'),
-                        force_2d=self.state.force,
+                        clover_2d=self.state.clover,
                         path_key=new_key)
                     self._show_predictions(pred)
 
@@ -870,7 +871,7 @@ class SegmentTab(QWidget):
             nuclei_2d = result.get('nuclei')
             nuclei_2d = nuclei_2d.astype(np.float32) if nuclei_2d is not None else None
             classifier.add_volume(new_key, col_2d, actin_2d,
-                                  nuclei_2d=nuclei_2d, force_2d=result['force'])
+                                  nuclei_2d=nuclei_2d, clover_2d=result['clover'])
             return stack, result, col_2d, actin_2d, nuclei_2d
 
         worker = _do_review_load()
@@ -882,6 +883,7 @@ class SegmentTab(QWidget):
             if nuclei_2d is not None:
                 self.state.projected['nuclei'] = nuclei_2d
             self.state.force = result['force']
+            self.state.clover = result['clover']
 
             _, _, H, W = stack.shape
 
@@ -907,7 +909,7 @@ class SegmentTab(QWidget):
                 pred = classifier.predict(
                     col_2d, actin_2d,
                     nuclei_2d=self.state.projected.get('nuclei'),
-                    force_2d=self.state.force,
+                    clover_2d=self.state.clover,
                     path_key=new_key)
                 self._show_predictions(pred)
 
@@ -974,7 +976,7 @@ class SegmentTab(QWidget):
         actin_2d   = self.state.projected['actinin']
         nuclei_2d  = self.state.projected.get('nuclei')
         cur_key    = self._current_file_key
-        force_2d   = self.state.force
+        clover_2d  = self.state.clover
 
         @thread_worker
         def _do_train():
@@ -983,7 +985,7 @@ class SegmentTab(QWidget):
                 return result, None
             pred = classifier.predict(
                 col_2d, actin_2d,
-                nuclei_2d=nuclei_2d, force_2d=force_2d, path_key=cur_key)
+                nuclei_2d=nuclei_2d, clover_2d=clover_2d, path_key=cur_key)
             return result, pred
 
         worker = _do_train()
@@ -1077,7 +1079,7 @@ class SegmentTab(QWidget):
         force      = self.state.force
         cur_key    = self._current_file_key
         classifier = self.classifier
-        force_2d   = self.state.force
+        clover_2d        = self.state.clover
         min_cell_area    = self.min_cell_area_spin.value()
         min_adh_area     = self.min_adhesion_area_spin.value()
         closing_radius   = self.cell_closing_radius_spin.value()
@@ -1087,7 +1089,7 @@ class SegmentTab(QWidget):
         def _do_process():
             pred = classifier.predict(
                 col_2d, actin_2d, nuclei_2d=nuclei_2d,
-                force_2d=force_2d, path_key=cur_key)
+                clover_2d=clover_2d, path_key=cur_key)
             return postprocess_pipeline(
                 ecm_pred=pred['ecm'],
                 cell_pred=pred['cell'],
@@ -1177,7 +1179,7 @@ class SegmentTab(QWidget):
             pred = self.classifier.predict(
                 col_2d, actin_2d,
                 nuclei_2d=self.state.projected.get('nuclei'),
-                force_2d=self.state.force,
+                clover_2d=self.state.clover,
                 path_key=self._current_file_key)
             self._show_predictions(pred)
 
