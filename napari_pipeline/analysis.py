@@ -10,11 +10,15 @@ Ported and extended from analysis_pipeline.py — operates on one image
 at a time.
 """
 
+import warnings
+
 import numpy as np
 import pandas as pd
 from scipy import ndimage
 from scipy.spatial import cKDTree
 from skimage.measure import regionprops
+
+from .segmentation import scale_px_linear, scale_px_area, REFERENCE_PIXEL_SIZE_UM
 
 try:
     from skan import Skeleton, summarize
@@ -45,7 +49,14 @@ CH = {
     'adhesion_labels': 6,   # instance-labeled adhesions (watershed-separated)
 }
 
-_SHOLL_RADII = np.arange(10, 150, 20)  # 7 radii for Sholl analysis
+# Sholl radii in *reference* pixels (tuned at REFERENCE_PIXEL_SIZE_UM). Scaled
+# to the dataset's actual pixel size inside measure_ecm via scale_px_linear so
+# the shells cover the same physical distances regardless of camera/mag.
+_SHOLL_RADII_REF = np.arange(10, 150, 20)  # 7 radii for Sholl analysis
+
+# Number of skeleton centres sampled for the Sholl profile, drawn at random
+# with a fixed seed so the result is reproducible but not corner-biased.
+_SHOLL_MAX_CENTERS = 20
 
 
 def _extract(image_7ch):
@@ -133,30 +144,101 @@ def _build_curvature_maps(skel_obj):
     return branch_curvatures, branch_coords_map
 
 
+def _adhesion_force_stats(force_int, adhesion_labels, min_valid_frac=0.5):
+    """
+    Per-adhesion force statistics that tolerate unmeasurable pixels.
+
+    Channel 5 uses NaN for "inside an adhesion but not measurable" (see
+    :func:`napari_pipeline.segmentation.compute_force_intensity`).
+    ``regionprops(...).intensity_mean`` returns NaN if *any* pixel is NaN,
+    which would poison every force metric, so statistics are computed over the
+    finite pixels only.
+
+    An adhesion whose measured fraction falls below ``min_valid_frac`` gets NaN
+    force statistics: too little of it was measured for a mean to mean
+    anything. ``valid_frac`` is always reported so callers can audit coverage.
+
+    Parameters
+    ----------
+    force_int : ndarray (H, W)
+        Channel-5 force intensity image.
+    adhesion_labels : ndarray (H, W)
+        Instance-labelled adhesions.
+    min_valid_frac : float
+        Minimum fraction of measurable pixels required to report force.
+
+    Returns
+    -------
+    dict
+        ``label -> (mean, max, median, valid_frac)``
+    """
+    stats = {}
+    for region in regionprops(np.asarray(adhesion_labels, dtype=np.int32)):
+        vals = force_int[tuple(region.coords.T)]
+        n_px = vals.size
+        if n_px == 0:
+            stats[region.label] = (np.nan, np.nan, np.nan, 0.0)
+            continue
+        finite = np.isfinite(vals)
+        valid_frac = float(finite.sum()) / n_px
+        if valid_frac < min_valid_frac or not finite.any():
+            stats[region.label] = (np.nan, np.nan, np.nan, valid_frac)
+            continue
+        v = vals[finite]
+        stats[region.label] = (
+            float(v.mean()), float(v.max()), float(np.median(v)), valid_frac)
+    return stats
+
+
 # -----------------------------------------------------------------------
 # Per-adhesion metrics
 # -----------------------------------------------------------------------
 
-def measure_adhesions(image_7ch, max_dist_to_cell=15):
+def measure_adhesions(image_7ch, max_dist_to_cell=15,
+                      pixel_size_um=REFERENCE_PIXEL_SIZE_UM):
     """
     Compute per-adhesion metrics from a single 7-channel image.
 
     Returns a DataFrame with one row per adhesion near a cell:
         adhesion_id, centroid_row, centroid_col,
         area, aspect_ratio, mean_force, max_force, median_force,
-        total_force,
+        total_force, force_valid_frac,
         dist_to_ecm, dist_to_skeleton, dist_to_cell,
         on_ecm, ecm_overlap_frac,
         alignment_angle, fiber_width, branch_overlap_count,
         local_ecm_curvature
+
+    Force statistics cover the *measurable* pixels only — unmeasurable pixels
+    (NaN in channel 5) are excluded, not treated as zero — and are themselves
+    NaN when fewer than half the adhesion's pixels were measurable.
+
+    Parameters
+    ----------
+    max_dist_to_cell : float
+        Adhesion-to-cell cutoff, in *reference* pixels (tuned at
+        REFERENCE_PIXEL_SIZE_UM). Scaled to the dataset's actual pixel size
+        via pixel_size_um so the same physical distance is used across
+        cameras/magnifications.
+    pixel_size_um : float
+        Isotropic pixel size (um/px) of this dataset. All pixel-space
+        distance gates below are pegged to it.
     """
+    # Peg every pixel-space distance gate to the dataset's pixel size so the
+    # metrics measure the same physical neighbourhood regardless of um/px.
+    max_dist_to_cell = scale_px_linear(max_dist_to_cell, pixel_size_um)
+    align_skel_gate  = scale_px_linear(20, pixel_size_um)  # d_skel proximity
+    align_ball_r     = scale_px_linear(10, pixel_size_um)  # skeleton PCA window
+    curv_query_gate  = scale_px_linear(20, pixel_size_um)  # curvature lookup
+    curv_match_tol   = scale_px_linear(2,  pixel_size_um)  # skel-coord match tol
+
     ch = _extract(image_7ch)
     adhesion_labels = ch['adhesion_labels'].astype(np.int32)
     force_int = ch['force_intensity']
     skeleton_img = ch['ecm_skeleton']
     skel_bin = skeleton_img > 0
 
-    regions = regionprops(adhesion_labels, intensity_image=force_int)
+    regions = regionprops(adhesion_labels)
+    force_stats = _adhesion_force_stats(force_int, adhesion_labels)
 
     dist_to_ecm, dist_to_skel, dist_to_cell = _distance_maps(ch)
 
@@ -199,12 +281,10 @@ def measure_adhesions(image_7ch, max_dist_to_cell=15):
         d_ecm = dist_to_ecm[coords].mean()
         d_skel = dist_to_skel[coords].mean()
 
-        # Force statistics — ch5 now stores true per-pixel FRET force
-        force_px = force_int[coords]
-        force_nz = force_px[force_px > 0]
-        mean_force   = float(force_px.mean())
-        max_force    = float(force_px.max())
-        median_force = float(np.median(force_nz)) if len(force_nz) > 0 else 0.0
+        # Force statistics over measurable pixels only (NaN = unmeasurable).
+        mean_force, max_force, median_force, force_valid_frac = force_stats.get(
+            region.label, (np.nan, np.nan, np.nan, 0.0))
+        n_valid_px = force_valid_frac * region.area
 
         # ECM overlap fraction (continuous) and binary threshold
         ecm_overlap_frac = float((dist_to_ecm[coords] <= 0).mean())
@@ -220,9 +300,9 @@ def measure_adhesions(image_7ch, max_dist_to_cell=15):
         # Both angles computed with identical arctan2(row, col) convention to
         # avoid the reference-frame inversion bug from region.orientation.
         alignment_angle = np.nan
-        if skel_tree is not None and d_skel <= 20:
+        if skel_tree is not None and d_skel <= align_skel_gate:
             centroid = np.array(region.centroid)
-            nearby_idx = skel_tree.query_ball_point(centroid, r=10)
+            nearby_idx = skel_tree.query_ball_point(centroid, r=align_ball_r)
             if len(nearby_idx) >= 3:
                 nearby = skel_coords[nearby_idx]
                 skel_centered = nearby - nearby.mean(axis=0)
@@ -247,13 +327,17 @@ def measure_adhesions(image_7ch, max_dist_to_cell=15):
                 except Exception:
                     pass
 
-        # Fiber width: skeleton intensity at nearest skeleton pixel
-        fiber_width = 0.0
+        # Fiber width: skeleton intensity at nearest skeleton pixel.
+        # Gated on the same proximity used for curvature — without a distance
+        # gate an adhesion nowhere near any matrix still reports the width of
+        # whatever fibre happens to be closest.
+        fiber_width = np.nan
         if skel_tree is not None:
             centroid = np.array(region.centroid)
-            _, nearest_idx = skel_tree.query(centroid)
-            pt = skel_coords[nearest_idx]
-            fiber_width = float(skeleton_img[pt[0], pt[1]])
+            dist_to_nearest, nearest_idx = skel_tree.query(centroid)
+            if dist_to_nearest <= curv_query_gate:
+                pt = skel_coords[nearest_idx]
+                fiber_width = float(skeleton_img[pt[0], pt[1]])
 
         # Branch overlap count
         branch_overlap_count = np.nan
@@ -266,14 +350,17 @@ def measure_adhesions(image_7ch, max_dist_to_cell=15):
         if branch_coords_map and skel_tree is not None:
             centroid = np.array(region.centroid)
             dist_to_nearest, nearest_idx = skel_tree.query(centroid)
-            if dist_to_nearest <= 20:
+            if dist_to_nearest <= curv_query_gate:
                 nearest_pt = skel_coords[nearest_idx]
+                # Take the *closest* branch point within tolerance, not the
+                # first one dict iteration happens to reach.
+                best_d = np.inf
                 for bid, pc in branch_coords_map.items():
                     dists = np.linalg.norm(pc - nearest_pt, axis=1)
-                    min_idx = np.argmin(dists)
-                    if dists[min_idx] < 2:
+                    min_idx = int(np.argmin(dists))
+                    if dists[min_idx] < curv_match_tol and dists[min_idx] < best_d:
+                        best_d = dists[min_idx]
                         local_ecm_curvature = float(branch_curvatures[bid][min_idx])
-                        break
 
         rows.append({
             'adhesion_id':         region.label,
@@ -284,7 +371,9 @@ def measure_adhesions(image_7ch, max_dist_to_cell=15):
             'mean_force':          mean_force,
             'max_force':           max_force,
             'median_force':        median_force,
-            'total_force':         mean_force * region.area,
+            # Mean over *measured* pixels x measured area — never zero-filled.
+            'total_force':         mean_force * n_valid_px,
+            'force_valid_frac':    force_valid_frac,
             'dist_to_ecm':         float(d_ecm),
             'dist_to_skeleton':    float(d_skel),
             'dist_to_cell':        float(d_cell),
@@ -303,36 +392,8 @@ def measure_adhesions(image_7ch, max_dist_to_cell=15):
 # Per-cell metrics
 # -----------------------------------------------------------------------
 
-def _morans_i(centroids, forces, threshold=50):
-    """
-    Compute Moran's I for spatial autocorrelation of force at adhesion sites.
-
-    Uses a binary spatial weight matrix (1 if within threshold pixels, else 0).
-    Self-contained — no PySAL dependency.
-
-    Returns float (Moran's I) or nan if insufficient variation or connectivity.
-    """
-    n = len(forces)
-    if n < 3:
-        return np.nan
-    z = forces - forces.mean()
-    if np.std(z) == 0:
-        return np.nan
-
-    tree = cKDTree(centroids)
-    pairs = list(tree.query_pairs(threshold))
-    if len(pairs) == 0:
-        return np.nan
-
-    W = np.zeros((n, n))
-    for i, j in pairs:
-        W[i, j] = W[j, i] = 1.0
-    W_sum = W.sum()
-
-    return float((n / W_sum) * (z @ W @ z) / (z @ z))
-
-
-def measure_cells(image_7ch, min_cell_area=500, compute_morans=False):
+def measure_cells(image_7ch, min_cell_area=500,
+                  pixel_size_um=REFERENCE_PIXEL_SIZE_UM):
     """
     Compute per-cell metrics from a single 7-channel image.
 
@@ -344,21 +405,35 @@ def measure_cells(image_7ch, min_cell_area=500, compute_morans=False):
         mean_force_on_ecm, mean_force_off_ecm,
         mean_adhesion_ecm_gap, ecm_alignment_cosine,
         orientation_coherence,
-        ripleys_l, morans_i
+        ripleys_l
 
     Parameters
     ----------
-    compute_morans : bool
-        Moran's I is expensive for large cell counts; disabled by default
-        for interactive viewer speed.  Set True for batch analysis.
+    min_cell_area : float
+        Minimum cell area in *reference* px² (tuned at REFERENCE_PIXEL_SIZE_UM);
+        scaled to this dataset's pixel size via pixel_size_um.
+    pixel_size_um : float
+        Isotropic pixel size (um/px) of this dataset.
     """
+    min_cell_area = scale_px_area(min_cell_area, pixel_size_um)
     ch = _extract(image_7ch)
     cell_labels = ch['cell_labels'].astype(np.int32)
     ecm_mask = ch['ecm_mask'] > 0
     force_int = ch['force_intensity']
     adhesion_labels = ch['adhesion_labels'].astype(np.int32)
 
-    force_regions = regionprops(adhesion_labels, intensity_image=force_int)
+    force_regions = regionprops(adhesion_labels)
+    # label -> (mean, max, median, valid_frac); mean is NaN when too little of
+    # the adhesion was measurable. Every force aggregate below drops those
+    # adhesions rather than counting them as zero force.
+    force_stats = _adhesion_force_stats(force_int, adhesion_labels)
+
+    def _adh_mean_force(region):
+        return force_stats.get(region.label, (np.nan,))[0]
+
+    def _adh_valid_area(region):
+        return force_stats.get(region.label, (np.nan, np.nan, np.nan, 0.0))[3] \
+            * region.area
 
     dist_to_ecm, _, _ = _distance_maps(ch)
 
@@ -406,22 +481,27 @@ def measure_cells(image_7ch, min_cell_area=500, compute_morans=False):
                        if dist_to_ecm[int(r.centroid[0]), int(r.centroid[1])] <= 0)
         adh_ecm_frac = n_on_ecm / n_adh if n_adh > 0 else 0.0
 
-        # Force statistics (pixel-level mean across all adhesion pixels in cell)
+        # Force statistics (pixel-level, measurable adhesion pixels in cell)
         force_vals = force_int[mask]
-        force_nz = force_vals[force_vals > 0]
+        force_nz = force_vals[np.isfinite(force_vals) & (force_vals > 0)]
         mean_force    = float(np.mean(force_nz)) if len(force_nz) > 0 else 0.0
         force_std_val = float(np.std(force_nz))  if len(force_nz) > 1 else 0.0
+
+        # Adhesions with a usable force measurement, kept alongside their
+        # mean so every force aggregate below works off the same subset.
+        measured = [(r, _adh_mean_force(r)) for r in cell_adhesions]
+        measured = [(r, f) for r, f in measured if np.isfinite(f)]
 
         # Derived cell-level force metrics
         adhesion_density = n_adh / area if area > 0 else 0.0
         total_adhesion_force = float(sum(
-            r.intensity_mean * r.area for r in cell_adhesions))
+            f * _adh_valid_area(r) for r, f in measured))
         force_per_cell_area = total_adhesion_force / area if area > 0 else 0.0
 
         # On-ECM vs off-ECM mean force (per-adhesion mean, split by ecm_overlap_frac)
-        on_forces  = [r.intensity_mean for r in cell_adhesions
+        on_forces  = [f for r, f in measured
                       if dist_to_ecm[int(r.centroid[0]), int(r.centroid[1])] <= 0]
-        off_forces = [r.intensity_mean for r in cell_adhesions
+        off_forces = [f for r, f in measured
                       if dist_to_ecm[int(r.centroid[0]), int(r.centroid[1])] > 0]
         mean_force_on_ecm  = float(np.mean(on_forces))  if on_forces  else np.nan
         mean_force_off_ecm = float(np.mean(off_forces)) if off_forces else np.nan
@@ -430,9 +510,9 @@ def measure_cells(image_7ch, min_cell_area=500, compute_morans=False):
         total_f = 0.0
         polarization = 0.0
         force_centroid = centroid.copy()
-        if n_adh > 0:
-            adh_centroids = np.array([r.centroid for r in cell_adhesions])
-            adh_forces = np.array([r.intensity_mean for r in cell_adhesions])
+        if measured:
+            adh_centroids = np.array([r.centroid for r, _ in measured])
+            adh_forces = np.array([f for _, f in measured])
             total_f = adh_forces.sum()
             if total_f > 0:
                 force_centroid = (adh_centroids * adh_forces[:, None]).sum(axis=0) / total_f
@@ -447,9 +527,16 @@ def measure_cells(image_7ch, min_cell_area=500, compute_morans=False):
         else:
             mean_gap = np.nan
 
-        # Force-ECM alignment cosine
+        # Force-ECM alignment cosine.
+        # Undefined when the cell centroid already sits inside ECM: the
+        # "direction to the nearest ECM pixel" is then a sub-pixel artifact of
+        # the distance transform, not a direction.
         ecm_align_cos = np.nan
-        if nearest_ecm_idx is not None and n_adh > 0 and total_f > 0:
+        centroid_in_ecm = dist_to_ecm[
+            int(np.clip(centroid[0], 0, ecm_mask.shape[0] - 1)),
+            int(np.clip(centroid[1], 0, ecm_mask.shape[1] - 1))] <= 0
+        if (nearest_ecm_idx is not None and n_adh > 0 and total_f > 0
+                and not centroid_in_ecm):
             pol_vec = force_centroid - centroid
             pol_mag = np.linalg.norm(pol_vec)
             if pol_mag > 0:
@@ -465,9 +552,9 @@ def measure_cells(image_7ch, min_cell_area=500, compute_morans=False):
 
         # Orientation coherence (nematic order R), force-weighted
         orientation_coherence = np.nan
-        if n_adh >= 3:
-            orientations = np.array([r.orientation for r in cell_adhesions])
-            adh_forces_arr = np.array([r.intensity_mean for r in cell_adhesions])
+        if len(measured) >= 3:
+            orientations = np.array([r.orientation for r, _ in measured])
+            adh_forces_arr = np.array([f for _, f in measured])
             total_fw = adh_forces_arr.sum()
             if total_fw > 0:
                 angles_2x = 2.0 * orientations
@@ -484,27 +571,42 @@ def measure_cells(image_7ch, min_cell_area=500, compute_morans=False):
                 y_max, x_max = adh_centroids_arr.max(axis=0)
                 width  = float(x_max - x_min) or 1.0
                 height = float(y_max - y_min) or 1.0
-                cell_area_f = float(area)
+                # Intensity must match the window K is estimated over. Passing
+                # the cell area with an adhesion-bounding-box window makes
+                # lambda = n/area inconsistent with the window and biases L.
+                # Caveat: cells are not convex, so the rectangular window still
+                # over-states the area actually available to adhesions.
+                window_area = width * height
                 centroids_xy = np.column_stack([
                     adh_centroids_arr[:, 1] - x_min,
                     adh_centroids_arr[:, 0] - y_min,
                 ])
-                radii = np.linspace(5, 50, 10)
+                radii = np.linspace(scale_px_linear(5, pixel_size_um),
+                                    scale_px_linear(50, pixel_size_um), 10)
                 Kest = _RipleysKEstimator(
-                    area=cell_area_f, x_max=width, y_max=height,
+                    area=window_area, x_max=width, y_max=height,
                     x_min=0, y_min=0)
-                k_vals = Kest(data=centroids_xy, radii=radii, mode='none')
+                # Ripley's isotropic edge correction. 'none' applies no
+                # correction at all and biases K downward near the border.
+                # 'translation' would be the usual alternative but is
+                # unusable here: it divides by the window-window intersection
+                # area, which is exactly zero for the pair of points spanning
+                # the full window width or height — and since the window *is*
+                # the points' own bounding box, such a pair always exists, so
+                # every radius comes back NaN. Padding the window to avoid it
+                # makes L a function of the padding constant (CSR drifts from
+                # 0 to +2.7 as the pad grows), so it is not an option either.
+                with warnings.catch_warnings():
+                    warnings.simplefilter('ignore', category=RuntimeWarning)
+                    k_vals = Kest(data=centroids_xy, radii=radii,
+                                  mode='ripley')
+                k_vals = np.asarray(k_vals, dtype=float)
+                if not np.isfinite(k_vals).all():
+                    raise ValueError('Ripley K undefined for this window')
                 l_vals = np.sqrt(np.maximum(k_vals, 0) / np.pi) - radii
                 ripleys_l = float(np.mean(l_vals))
             except Exception:
                 pass
-
-        # Moran's I (gated — expensive for many cells)
-        morans_i_val = np.nan
-        if compute_morans and n_adh >= 3:
-            adh_centroids_arr = np.array([r.centroid for r in cell_adhesions])
-            adh_forces_arr = np.array([r.intensity_mean for r in cell_adhesions])
-            morans_i_val = _morans_i(adh_centroids_arr, adh_forces_arr)
 
         rows.append({
             'cell_id':               int(cid),
@@ -523,7 +625,6 @@ def measure_cells(image_7ch, min_cell_area=500, compute_morans=False):
             'ecm_alignment_cosine':  ecm_align_cos,
             'orientation_coherence': orientation_coherence,
             'ripleys_l':             ripleys_l,
-            'morans_i':              morans_i_val,
         })
 
     return pd.DataFrame(rows)
@@ -533,7 +634,7 @@ def measure_cells(image_7ch, min_cell_area=500, compute_morans=False):
 # ECM topology metrics (per image)
 # -----------------------------------------------------------------------
 
-def measure_ecm(image_7ch):
+def measure_ecm(image_7ch, pixel_size_um=REFERENCE_PIXEL_SIZE_UM):
     """
     Compute ECM-level metrics from a single 7-channel image.
 
@@ -543,7 +644,14 @@ def measure_ecm(image_7ch):
         dead_end_ratio, sholl_auc, sholl_peak
 
     skan-dependent keys are NaN when skan is not installed.
+
+    Parameters
+    ----------
+    pixel_size_um : float
+        Isotropic pixel size (um/px); pegs the Sholl shell radii so they cover
+        the same physical distances across cameras/magnifications.
     """
+    sholl_radii = scale_px_linear(_SHOLL_RADII_REF, pixel_size_um)
     ch = _extract(image_7ch)
     ecm_mask = ch['ecm_mask'] > 0
     skeleton = ch['ecm_skeleton']
@@ -581,11 +689,19 @@ def measure_ecm(image_7ch):
             if len(bd) > 0:
                 n_branches = len(bd)
                 total_length = float(bd['branch-distance'].sum())
-                branch_density = (n_branches / total_length
-                                  if total_length > 0 else 0.0)
+                # Branches per px² of ECM — what the name claims. Dividing by
+                # total skeleton length instead makes this the exact
+                # reciprocal of mean_branch_length, i.e. the same number
+                # twice, which also inflates the BH multiple-testing count.
+                branch_density = (n_branches / ecm_area
+                                  if ecm_area > 0 else np.nan)
                 mean_branch_length = float(bd['branch-distance'].mean())
                 type_counts = bd['branch-type'].value_counts(normalize=True)
-                dead_end_ratio = float(type_counts.get(1, 0))
+                # Type 1 = junction-to-endpoint (one free tip);
+                # type 0 = endpoint-to-endpoint (an isolated fibre, two free
+                # tips). Both are "ends at a free tip rather than a junction".
+                dead_end_ratio = float(type_counts.get(0, 0)
+                                       + type_counts.get(1, 0))
 
                 # Sholl on full-image skeleton using junction points as centers.
                 # Junction nodes (degree > 2) are biologically meaningful centers
@@ -595,17 +711,27 @@ def measure_ecm(image_7ch):
                     skel_coords = np.column_stack(np.where(skel_bin))
                     junction_mask = skel_obj.degrees > 2
                     junction_coords = skel_obj.coordinates[junction_mask].astype(int)
+                    # Sample randomly (fixed seed) rather than taking the first
+                    # few in raster order — that samples the top-left corner of
+                    # every image, not the network.
+                    rng = np.random.default_rng(0)
+                    n_sample = _SHOLL_MAX_CENTERS
                     if len(junction_coords) >= 1:
-                        sample_pts = junction_coords[:5]
+                        pool = junction_coords
                     else:
-                        sample_pts = skel_coords[::max(1, len(skel_coords) // 5)][:5]
+                        pool = skel_coords
+                    if len(pool) > n_sample:
+                        sample_pts = pool[
+                            rng.choice(len(pool), n_sample, replace=False)]
+                    else:
+                        sample_pts = pool
 
                     profiles = []
                     for center in sample_pts:
                         try:
                             _, _, counts = _sholl_analysis(
                                 skel_obj, center=tuple(center),
-                                shells=_SHOLL_RADII)
+                                shells=sholl_radii)
                             profiles.append(counts)
                         except Exception:
                             pass
@@ -651,7 +777,6 @@ METRIC_REGISTRY = {
     'Adhesion Orientation Agreement':     ('cells', 'orientation_coherence'),
     'Adhesion ECM Embedding':             ('cells', 'mean_adhesion_ecm_gap'),
     "Ripley's L (Adhesion Clustering)":   ('cells', 'ripleys_l'),
-    "Moran's I (Force Clustering)":       ('cells', 'morans_i'),
     # Per-adhesion
     'Adhesion Area':                      ('adhesions', 'area'),
     'Adhesion Total Force':               ('adhesions', 'total_force'),
@@ -659,6 +784,7 @@ METRIC_REGISTRY = {
     'Adhesion Mean Force':                ('adhesions', 'mean_force'),
     'Adhesion Max Force':                 ('adhesions', 'max_force'),
     'Adhesion Median Force':              ('adhesions', 'median_force'),
+    'Adhesion Force Coverage':            ('adhesions', 'force_valid_frac'),
     'Adhesion Dist to ECM':               ('adhesions', 'dist_to_ecm'),
     'Adhesion Dist to Skeleton':          ('adhesions', 'dist_to_skeleton'),
     'Adhesion Dist to Cell':              ('adhesions', 'dist_to_cell'),
@@ -693,6 +819,7 @@ METRIC_PLOT_TYPE = {
     'Adhesion Mean Force':             'hist_kde',
     'Adhesion Max Force':              'hist_kde',
     'Adhesion Median Force':           'hist_kde',
+    'Adhesion Force Coverage':         'hist_kde',
     'Adhesion Dist to ECM':            'hist_kde',
     'Adhesion Dist to Skeleton':       'hist_kde',
     'Adhesion Dist to Cell':           'hist_kde',
@@ -718,7 +845,6 @@ METRIC_PLOT_TYPE = {
     'Adhesion Orientation Agreement':  'strip_box',
     'Adhesion ECM Embedding':          'strip_box',
     "Ripley's L (Adhesion Clustering)":'strip_box',
-    "Moran's I (Force Clustering)":    'strip_box',
     # Per-image ECM — very small N → strip+box shows every image
     'ECM Area':                        'strip_box',
     'Skeleton Length':                 'strip_box',
@@ -733,7 +859,10 @@ METRIC_PLOT_TYPE = {
 # Per-metric unit and description.
 # unit: string appended to axis labels, e.g. "px²" → "Cell Area (px²)"
 # description: shown in the UI when a batch metric is plotted
-# Distances/lengths are in pixels (1 px = 0.18 µm at standard acquisition).
+# Reported distances/areas are in this dataset's own pixels (multiply by the
+# project's pixel_size_um to get µm). The internal distance thresholds used to
+# compute the metrics are pegged to pixel_size_um so they cover a fixed
+# physical scale regardless of camera/magnification.
 METRIC_META = {
     'Cell Area': {
         'unit': 'px²',
@@ -795,17 +924,13 @@ METRIC_META = {
         'unit': 'px',
         'description': "Per-cell. Ripley's L(r) averaged over radii 5–50 px. L > 0 = adhesions cluster more than random; L ≈ 0 = random; L < 0 = dispersed.",
     },
-    "Moran's I (Force Clustering)": {
-        'unit': '',
-        'description': "Per-cell. Moran's I spatial autocorrelation of adhesion force (−1 to +1). +1 = high-force adhesions cluster together; 0 = no pattern; −1 = checkerboard. Computed only in batch mode.",
-    },
     'Adhesion Area': {
         'unit': 'px²',
         'description': 'Per-adhesion. Pixel area of the focal adhesion.',
     },
     'Adhesion Total Force': {
         'unit': 'pN·px²',
-        'description': 'Per-adhesion. Mean force × area — total mechanical load the adhesion transmits. Larger adhesions with high mean force score highest.',
+        'description': 'Per-adhesion. Mean force × *measured* area — total mechanical load the adhesion transmits over the pixels where force could be measured. Unmeasurable pixels are excluded, not counted as zero force.',
     },
     'Adhesion Aspect Ratio': {
         'unit': '',
@@ -813,15 +938,19 @@ METRIC_META = {
     },
     'Adhesion Mean Force': {
         'unit': 'pN',
-        'description': 'Per-adhesion. Mean vinculin tension (FRET-derived) within the adhesion.',
+        'description': 'Per-adhesion. Mean vinculin tension (FRET-derived) over the pixels where force was measurable. Unmeasurable pixels are excluded, not zero-filled; NaN when under half the adhesion was measurable.',
     },
     'Adhesion Max Force': {
         'unit': 'pN',
-        'description': 'Per-adhesion. Peak vinculin tension within the adhesion. Relevant for threshold-based signaling (e.g., talin unfolding above ~5–7 pN).',
+        'description': 'Per-adhesion. Peak vinculin tension over the measurable pixels. Relevant for threshold-based signaling (e.g., talin unfolding above ~5–7 pN). Capped by the force ceiling set in the FRET tab.',
     },
     'Adhesion Median Force': {
         'unit': 'pN',
-        'description': 'Per-adhesion. Median vinculin tension within the adhesion. More robust than mean when a few bright pixels dominate.',
+        'description': 'Per-adhesion. Median vinculin tension over the measurable pixels. More robust than mean when a few bright pixels dominate.',
+    },
+    'Adhesion Force Coverage': {
+        'unit': 'fraction',
+        'description': 'Per-adhesion QC. Fraction of the adhesion where force could be measured (acceptor above threshold, unsaturated, efficiency above the force-ceiling floor). Low values flag under-exposed images whose force numbers should not be trusted; force metrics are NaN below 0.5.',
     },
     'Adhesion Dist to ECM': {
         'unit': 'px',
@@ -868,8 +997,8 @@ METRIC_META = {
         'description': 'Per-image. Mean ECM fiber half-width along the skeleton.',
     },
     'Branch Density': {
-        'unit': 'branches/px',
-        'description': 'Per-image. Number of skeleton branches per pixel of total skeleton length. Higher = more branched ECM network.',
+        'unit': 'branches/px²',
+        'description': 'Per-image. Number of skeleton branches per pixel² of ECM area. Higher = more branched ECM network for the same amount of matrix.',
     },
     'Mean Branch Length': {
         'unit': 'px',
@@ -877,11 +1006,11 @@ METRIC_META = {
     },
     'Dead-End Branch Ratio': {
         'unit': 'fraction',
-        'description': 'Per-image. Fraction of skeleton branches that end at a free tip rather than a junction. Higher = more loose fiber ends.',
+        'description': 'Per-image. Fraction of skeleton branches with at least one free tip — junction-to-endpoint plus isolated endpoint-to-endpoint fibers. Higher = more loose fiber ends.',
     },
     'ECM Network Complexity': {
         'unit': 'crossings',
-        'description': 'Per-image. Total ECM skeleton crossings summed across Sholl radii (10–130 px), centered on junction nodes. Higher = more complex, interconnected ECM.',
+        'description': 'Per-image. Total ECM skeleton crossings summed across 7 Sholl shells (10–130 px at the reference pixel size, rescaled to this dataset\'s um/px), centered on up to 20 randomly sampled junction nodes. Higher = more complex, interconnected ECM.',
     },
     'Peak Network Crossings': {
         'unit': 'crossings',

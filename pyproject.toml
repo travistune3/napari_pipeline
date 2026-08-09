@@ -17,10 +17,11 @@ dependencies = [
     "tifffile",
     "pandas",
     "matplotlib",
-]
-
-[project.optional-dependencies]
-analysis = [
+    # seaborn backs every histogram/KDE plot in the Analysis tab; skan and
+    # astropy back its ECM-topology and clustering metrics. All three are
+    # imported unconditionally at plot time, so none of them is optional
+    # given the README's plain `pip install -e .`.
+    "seaborn",
     "skan",
     "astropy",
 ]
@@ -31,3 +32,8 @@ napari-pipeline = "napari_pipeline.cli:main"
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["napari_pipeline*"]
+
+[tool.setuptools.package-data]
+# The force LUT is resolved relative to the package directory, so it has to
+# travel with it in a non-editable install.
+napari_pipeline = ["Fret_LUT/*.txt"]

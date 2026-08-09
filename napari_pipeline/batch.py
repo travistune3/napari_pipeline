@@ -7,8 +7,11 @@ Processes multiple raw TIF files through the full pipeline
 and saves genotype-grouped output matching analysis_pipeline.py format.
 """
 
+import csv
+import json
 import os
 import re
+import time
 import traceback
 import numpy as np
 import tifffile
@@ -16,9 +19,32 @@ from pathlib import Path
 from concurrent.futures import ProcessPoolExecutor, as_completed
 
 from .projection import project_channels
-from .segmentation import postprocess_pipeline
+from .segmentation import (
+    postprocess_pipeline, REFERENCE_PIXEL_SIZE_UM,
+    scale_px_area, scale_px_linear,
+)
 from .pixel_classifier import PixelClassifier
 from .fret import channel_map_from_params
+
+
+def _pegged_area_params(params):
+    """Area/radius postprocess defaults (min_cell_area, min_adhesion_area,
+    cell_closing_radius), pegged to the project's pixel_size_um when not
+    explicitly overridden in params, so the same physical structure size is
+    used regardless of the dataset's um/px."""
+    pixel_size_um = params.get('pixel_size_um', REFERENCE_PIXEL_SIZE_UM)
+    min_cell_area = params.get('min_cell_area')
+    if min_cell_area is None:
+        min_cell_area = scale_px_area(5000, pixel_size_um)
+    min_adhesion_area = params.get('min_adhesion_area')
+    if min_adhesion_area is None:
+        min_adhesion_area = scale_px_area(15, pixel_size_um)
+    cell_closing_radius = params.get('cell_closing_radius')
+    if cell_closing_radius is None:
+        cell_closing_radius = scale_px_linear(5, pixel_size_um)
+    # disk() needs an int radius: disk(4.15) is a 10x10 footprint with no
+    # centre pixel, which shifts the closed cell mask by half a pixel.
+    return min_cell_area, min_adhesion_area, int(round(cell_closing_radius))
 
 
 def default_worker_count():
@@ -54,6 +80,13 @@ def _worker_init(model_path, lut_eff, lut_force):
     for rf in clf._rfs.values():
         rf.n_jobs = 1
 
+    # Workers only predict — the embedded training volumes and annotations
+    # (75-175 MB per worker) are dead weight held for the whole run.
+    clf._volumes = {}
+    clf._annotations = {}
+    clf._feat_cache = {}
+    clf._feat_cache_order = []
+
     _WORKER_STATE['clf'] = clf
     _WORKER_STATE['lut_eff'] = lut_eff
     _WORKER_STATE['lut_force'] = lut_force
@@ -84,6 +117,8 @@ def _process_one(file_info, params):
         collagen_suppress=params.get('collagen_suppress', False),
         channel_map=ch_map,
         z_sharpness_trim=params.get('z_sharpness_trim', False),
+        background_subtract_fret=params.get('background_subtract', True),
+        force_ceiling_pn=params.get('force_ceiling_pn', 7.0),
     )
     collagen = projected['collagen']
     actinin  = projected['actinin']
@@ -93,6 +128,7 @@ def _process_one(file_info, params):
 
     pred = clf.predict(collagen, actinin, nuclei_2d=nuclei, clover_2d=clover)
 
+    min_cell_area, min_adhesion_area, cell_closing_radius = _pegged_area_params(params)
     pp = postprocess_pipeline(
         ecm_pred=pred['ecm'],
         cell_pred=pred['cell'],
@@ -101,25 +137,56 @@ def _process_one(file_info, params):
         collagen=collagen,
         force=force,
         nuclei_2d=nuclei,
-        min_cell_area=params.get('min_cell_area', 5000),
-        min_adhesion_area=params.get('min_adhesion_area', 15),
-        cell_closing_radius=params.get('cell_closing_radius', 5),
+        min_cell_area=min_cell_area,
+        min_adhesion_area=min_adhesion_area,
+        cell_closing_radius=cell_closing_radius,
         cell_erode_frac=params.get('cell_erode_frac', 0.6),
+        pixel_size_um=params.get('pixel_size_um', REFERENCE_PIXEL_SIZE_UM),
     )
     return pp['segmented_7ch']
 
-def scan_raw_data(raw_dir):
+# Mouse-ID filename patterns, tried in order. The first capturing group is
+# the ID. Both known layouts are covered:
+#   20240403_1819_1819_2_CM_CS1.tif   (cardiomyocyte)  -> 1819
+#   251014_CF_decm_3387_018.tif       (fibroblast)     -> 3387
+# A project can override this with a "mouse_id_regex" key in params.json
+# (a single pattern string, or a list of them).
+DEFAULT_MOUSE_ID_PATTERNS = [
+    r'_(\d{4})_\d{4}_',
+    r'_decm_(\d+)_',
+]
+
+
+def parse_mouse_id(name, patterns=None):
+    """Return the mouse ID parsed from a filename, or 'unknown'."""
+    if patterns is None:
+        patterns = DEFAULT_MOUSE_ID_PATTERNS
+    elif isinstance(patterns, str):
+        patterns = [patterns]
+    for pattern in patterns:
+        m = re.search(pattern, name)
+        if m:
+            return m.group(1)
+    return 'unknown'
+
+
+def scan_raw_data(raw_dir, mouse_id_regex=None):
     """
     Scan a directory for raw TIF files and parse their filenames.
 
     Genotype is taken from the immediate parent folder name
     (e.g. images/WT/file.tif  ->  genotype='WT').
-    Mouse ID is parsed from the filename when present (for bookkeeping only).
+    Mouse ID is parsed from the filename — it is the statistical unit of
+    analysis, so a project whose filenames match none of the default patterns
+    should set ``mouse_id_regex`` rather than accept 'unknown' throughout.
 
     Parameters
     ----------
     raw_dir : str or Path
         Directory containing one subfolder per genotype, each holding .tif files.
+    mouse_id_regex : str or list[str] or None
+        Pattern(s) whose first capturing group is the mouse ID. Defaults to
+        DEFAULT_MOUSE_ID_PATTERNS.
 
     Returns
     -------
@@ -136,9 +203,7 @@ def scan_raw_data(raw_dir):
         # Genotype = subfolder name (e.g. images/WT/ -> 'WT')
         genotype = f.parent.name
 
-        # Mouse ID parsed from filename when it matches _XXXX_XXXX_ pattern
-        m = re.search(r'_(\d{4})_\d{4}_', name)
-        mouse_id = m.group(1) if m else 'unknown'
+        mouse_id = parse_mouse_id(name, mouse_id_regex)
 
         # Parse field type (CS or L) and number
         fm = re.search(r'_(CS|L)(\d+)\.tif$', name, re.IGNORECASE)
@@ -155,6 +220,12 @@ def scan_raw_data(raw_dir):
         })
 
     results.sort(key=lambda x: (x['genotype'], x['filename']))
+
+    n_unknown = sum(1 for r in results if r['mouse_id'] == 'unknown')
+    if n_unknown:
+        print(f"[batch] WARNING: {n_unknown}/{len(results)} file(s) have no "
+              f"parseable mouse ID. Mouse-level statistics need one — set "
+              f"'mouse_id_regex' in params.json to match your filenames.")
     return results
 
 
@@ -171,6 +242,9 @@ def process_single_file(filepath, params, lut_eff, lut_force, seg_model_path=Non
         - abt, dbt, G, venus_thres, leave_neg: FRET params
         - actin_filter: 'none', 'percentile', or 'local_otsu'
         - filter_params: dict (filter-specific parameters)
+        - pixel_size_um: float, isotropic pixel size in um (default 0.18).
+          Used to peg min_cell_area/min_adhesion_area/cell_closing_radius
+          defaults to the same physical size when not explicitly set below.
         - min_cell_area: int (cell debris removal threshold, px²)
         - min_adhesion_area: int (adhesion debris removal threshold, px²)
         - cell_closing_radius: int (disk radius for cell mask closing, px)
@@ -203,6 +277,8 @@ def process_single_file(filepath, params, lut_eff, lut_force, seg_model_path=Non
         collagen_suppress=params.get('collagen_suppress', False),
         channel_map=ch_map,
         z_sharpness_trim=params.get('z_sharpness_trim', False),
+        background_subtract_fret=params.get('background_subtract', True),
+        force_ceiling_pn=params.get('force_ceiling_pn', 7.0),
     )
     collagen = projected['collagen']
     actinin  = projected['actinin']
@@ -220,6 +296,7 @@ def process_single_file(filepath, params, lut_eff, lut_force, seg_model_path=Non
     clf = PixelClassifier.load(seg_model_path)
     pred = clf.predict(collagen, actinin, nuclei_2d=nuclei, clover_2d=clover)
 
+    min_cell_area, min_adhesion_area, cell_closing_radius = _pegged_area_params(params)
     pp = postprocess_pipeline(
         ecm_pred=pred['ecm'],
         cell_pred=pred['cell'],
@@ -228,17 +305,63 @@ def process_single_file(filepath, params, lut_eff, lut_force, seg_model_path=Non
         collagen=collagen,
         force=force,
         nuclei_2d=nuclei,
-        min_cell_area=params.get('min_cell_area', 5000),
-        min_adhesion_area=params.get('min_adhesion_area', 15),
-        cell_closing_radius=params.get('cell_closing_radius', 5),
+        min_cell_area=min_cell_area,
+        min_adhesion_area=min_adhesion_area,
+        cell_closing_radius=cell_closing_radius,
         cell_erode_frac=params.get('cell_erode_frac', 0.6),
+        pixel_size_um=params.get('pixel_size_um', REFERENCE_PIXEL_SIZE_UM),
     )
 
     return pp['segmented_7ch']
 
 
+def _write_batch_params(output_dir, params, lut_path, file_list):
+    """Record what produced this set of outputs, next to the outputs.
+
+    Without this a stack of *_segmented.tiff files carries no trace of the
+    force ceiling, pixel size, or classifier they were made with.
+    """
+    payload = {
+        'timestamp':      time.strftime('%Y-%m-%dT%H:%M:%S'),
+        'n_files':        len(file_list),
+        'pixel_size_um':  params.get('pixel_size_um', REFERENCE_PIXEL_SIZE_UM),
+        'force_ceiling_pn': params.get('force_ceiling_pn', 7.0),
+        'lut_path':       str(lut_path) if lut_path else None,
+        'params':         params,
+    }
+    out = Path(output_dir) / 'batch_params.json'
+    with open(out, 'w') as f:
+        json.dump(payload, f, indent=2, default=str)
+    print(f"[batch] Wrote provenance to {out}")
+
+
+_MANIFEST_FIELDS = ['slice_index', 'filename', 'mouse_id', 'genotype',
+                    'field_type', 'field_num']
+
+
+def _write_manifest(out_path, entries):
+    """Write the per-slice identity sidecar for one genotype stack.
+
+    entries : list[dict] -- the scan_raw_data records, in stack-slice order.
+    """
+    manifest = out_path.with_suffix('.manifest.csv')
+    with open(manifest, 'w', newline='') as f:
+        writer = csv.DictWriter(f, fieldnames=_MANIFEST_FIELDS)
+        writer.writeheader()
+        for i, fi in enumerate(entries):
+            writer.writerow({
+                'slice_index': i,
+                'filename':    fi['filename'],
+                'mouse_id':    fi['mouse_id'],
+                'genotype':    fi['genotype'],
+                'field_type':  fi['field_type'],
+                'field_num':   fi['field_num'],
+            })
+    return manifest
+
+
 def run_batch(file_list, params, output_dir, lut_eff, lut_force,
-              max_workers=None):
+              max_workers=None, lut_path=None):
     """
     Process all files in parallel, group by genotype, and save stacked output.
 
@@ -259,6 +382,8 @@ def run_batch(file_list, params, output_dir, lut_eff, lut_force,
         Force lookup table arrays.
     max_workers : int, optional
         Number of parallel processes. Defaults to ``default_worker_count()``.
+    lut_path : str or Path, optional
+        Path to the force LUT in use, recorded in ``batch_params.json``.
 
     Yields
     ------
@@ -317,27 +442,50 @@ def run_batch(file_list, params, output_dir, lut_eff, lut_force,
             yield completed, total
 
     # Reassemble in the caller's original file order for reproducible stacks.
-    # Track filenames alongside arrays so the Review tab can identify each slice.
+    # Track the full scan record alongside each array so the Review and
+    # Analysis tabs can recover which image — and which mouse — a slice is.
     results_by_genotype = {}
     for fi in file_list:
         r = results_by_path.get(str(fi['path']))
         if r is None:
             continue
-        results_by_genotype.setdefault(fi['genotype'], []).append(
-            (r, fi['filename']))
+        results_by_genotype.setdefault(fi['genotype'], []).append((r, fi))
 
     output_paths = {}
     for genotype, entries in results_by_genotype.items():
         arrays = [e[0] for e in entries]
-        filenames = [e[1] for e in entries]
+        infos  = [e[1] for e in entries]
+
+        # np.stack on mismatched shapes raises an opaque error that names no
+        # file. Check first and say which images disagree.
+        shapes = {a.shape for a in arrays}
+        if len(shapes) > 1:
+            by_shape = {}
+            for arr, fi in entries:
+                by_shape.setdefault(arr.shape, []).append(fi['filename'])
+            detail = '; '.join(
+                f"{shape}: {', '.join(names[:3])}"
+                f"{f' (+{len(names) - 3} more)' if len(names) > 3 else ''}"
+                for shape, names in by_shape.items())
+            raise ValueError(
+                f"Genotype '{genotype}' has images of differing sizes, which "
+                f"cannot be stacked into one output file — {detail}. Crop or "
+                f"re-acquire them to a common size, or process them as "
+                f"separate genotype folders.")
+
         stacked = np.stack(arrays, axis=0)  # (n_images, H, W, 7)
         out_path = output_dir / f'{genotype}_segmented.tiff'
         print(f"Saving {genotype}: {stacked.shape} -> {out_path}")
         tifffile.imwrite(str(out_path), stacked)
-        # Sidecar: one source filename per stack slice, in order.
-        manifest = out_path.with_suffix('.filenames.txt')
-        manifest.write_text('\n'.join(filenames) + '\n')
+        # Sidecar: one source filename per stack slice, in order. Kept for
+        # compatibility with outputs written before the manifest existed.
+        legacy = out_path.with_suffix('.filenames.txt')
+        legacy.write_text('\n'.join(fi['filename'] for fi in infos) + '\n')
+        # Full per-slice identity, including the mouse each image came from.
+        _write_manifest(out_path, infos)
         output_paths[genotype] = out_path
+
+    _write_batch_params(output_dir, params, lut_path, file_list)
 
     if errors:
         print(f"\n{len(errors)} file(s) failed:")

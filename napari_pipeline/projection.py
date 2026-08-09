@@ -4,13 +4,24 @@ Projection module — 2-D smart projection from z-stacks.
 
 ECM/collagen: simple sum projection.
 Actinin: per-slice alpha bleed-through correction (ECM → actinin) then sum,
-         with optional post-filters and 2-D correction passes.
+         with optional post-filters and 2-D correction passes.  Correction is
+         skipped when the ECM channel is a proxy (ecm_is_real=False).
 
 FRET channels (clover/fret/ruby): per-slice FRET correction then weighted-mean
-project using the background-subtracted acceptor (ruby) intensity as the weight.
-Pixels with no sensor signal in any slice fall back to zero.
+project using the background-subtracted acceptor (ruby) intensity *masked to
+the voxels FRET correction accepted* as the weight.  Pixels with no valid
+sensor signal in any slice come back as NaN, not zero — zero would be read as
+efficiency 0, which sits on the LUT's 64 pN asymptote.
 Max projection is available via fret_projection='max' for comparison.
+
+Force convention in the projected 'force' map (and hence channel 5 of the
+7-channel output):
+    NaN     — not measurable (no valid signal, or efficiency below the floor
+              implied by force_ceiling_pn)
+    finite  — measured force in pN
 """
+
+import warnings
 
 import numpy as np
 from skimage.filters import rank
@@ -19,6 +30,7 @@ from skimage.morphology import disk
 from .fret import (
     CH_CLOVER, CH_FRET, CH_RUBY, CH_COLLAGEN, CH_ACTININ,
     background_subtract, fret_correct, default_channel_map,
+    eff_floor_from_force_ceiling, eff_to_force,
 )
 
 
@@ -82,7 +94,8 @@ def estimate_alpha_2d(col_2d, actin_2d, **kwargs):
     return float(alphas[0])
 
 
-def project_actinin(col_zyx, actin_zyx, actin_filter='none', filter_params=None):
+def project_actinin(col_zyx, actin_zyx, actin_filter='none', filter_params=None,
+                    ecm_is_real=True):
     """
     Smart actinin projection: per-slice alpha correction then sum.
 
@@ -94,6 +107,12 @@ def project_actinin(col_zyx, actin_zyx, actin_filter='none', filter_params=None)
         'percentile': {'percentile': 20}
         'local_otsu': {'radius': 50}
         'multiotsu':  {'n_classes': 3}
+    ecm_is_real : bool
+        Whether the ECM channel is genuine collagen.  When False the channel
+        is a proxy (e.g. FRET bleed-through), so subtracting alpha x ECM would
+        be "correcting collagen bleed-through" using a channel the user has
+        declared not to be collagen — the correction is skipped and actinin is
+        summed as-is.
 
     Returns
     -------
@@ -105,8 +124,11 @@ def project_actinin(col_zyx, actin_zyx, actin_filter='none', filter_params=None)
     col   = np.asarray(col_zyx,   dtype=np.float32)
     actin = np.asarray(actin_zyx, dtype=np.float32)
 
-    alphas    = estimate_alphas(col, actin)
-    corrected = np.clip(actin - alphas[:, None, None] * col, 0, None)
+    if ecm_is_real:
+        alphas    = estimate_alphas(col, actin)
+        corrected = np.clip(actin - alphas[:, None, None] * col, 0, None)
+    else:
+        corrected = actin
     proj      = corrected.sum(axis=0).astype(np.float32)
 
     if actin_filter == 'none':
@@ -218,14 +240,16 @@ def _fret_weighted_mean(vol, weight_vol):
     """
     Weighted mean of vol along Z, using weight_vol as per-voxel weights.
 
-    Pixels where the total weight is zero (no sensor signal anywhere in Z)
-    are returned as 0.0 rather than NaN.
+    Pixels where the total weight is zero — no *valid* sensor signal anywhere
+    in Z — are returned as NaN, not 0.0.  Returning 0 there would be read
+    downstream as "efficiency zero", which the LUT maps to its 64 pN
+    asymptote; NaN routes them into the not-measurable path instead.
     """
     total_w = weight_vol.sum(axis=0)
     with np.errstate(invalid='ignore', divide='ignore'):
         proj = np.where(total_w > 0,
                         (vol * weight_vol).sum(axis=0) / total_w,
-                        0.0)
+                        np.nan)
     return proj.astype(np.float32)
 
 
@@ -235,7 +259,9 @@ def project_channels(stack_zcyx, fret_params, lut_eff, lut_force,
                      collagen_suppress=False,
                      channel_map=None,
                      z_sharpness_trim=False,
-                     fret_projection='weighted_mean'):
+                     fret_projection='weighted_mean',
+                     background_subtract_fret=True,
+                     force_ceiling_pn=7.0):
     """
     Full projection pipeline: FRET (per-slice) + smart actinin + sum collagen.
 
@@ -249,6 +275,8 @@ def project_channels(stack_zcyx, fret_params, lut_eff, lut_force,
     apply_post_correction : bool
         After projection, run a 2-D alpha correction on the projected images
         to catch residual bleed-through not removed by per-slice correction.
+        Skipped when channel_map['ecm_is_real'] is False — there is no
+        collagen bleed-through to correct if the ECM channel is a proxy.
     collagen_suppress : bool
         After projection, suppress actinin in bright ECM regions that are not
         protected by genuine cell signal (high actinin).  Skipped automatically
@@ -263,16 +291,28 @@ def project_channels(stack_zcyx, fret_params, lut_eff, lut_force,
     fret_projection : str
         How to collapse the per-slice FRET volumes into 2-D.
         'weighted_mean' (default) — weighted mean using background-subtracted
-            acceptor (ruby) intensity as the per-voxel weight.  Emphasises
-            slices where the FRET sensor is genuinely present; much less noisy
-            than max projection.
+            acceptor (ruby) intensity as the per-voxel weight, masked to the
+            voxels FRET correction accepted.  Emphasises slices where the FRET
+            sensor is genuinely present; much less noisy than max projection.
         'max' — legacy behaviour, take the per-pixel maximum across Z.
+    background_subtract_fret : bool
+        Apply mode-based background subtraction to the three FRET channels
+        (clover / sensitized emission / ruby) before correction.  Set False
+        for data that arrives already offset-corrected.  Does not affect the
+        collagen / actinin / nuclei channels.
+    force_ceiling_pn : float
+        Maximum reportable force in pN.  Efficiencies mapping above it sit on
+        the near-vertical bottom of the LUT where a few counts of noise read
+        as tens of pN, so they are reported as NaN instead.  ``0`` disables.
 
     Returns
     -------
     dict with keys 'collagen', 'actinin', 'fc', 'eff', 'force' — all (H,W) float32.
     Also includes 'nuclei' (H,W) float32 sum-projection when channel_map['nuclei']
     is not None.
+
+    The projected 'force' map uses NaN for "not measurable" (no valid sensor
+    signal anywhere in Z, or efficiency below the force ceiling's floor).
     """
     cm = channel_map if channel_map is not None else default_channel_map()
     ch_clover    = cm['clover']
@@ -293,39 +333,77 @@ def project_channels(stack_zcyx, fret_params, lut_eff, lut_force,
     nz = stack_zcyx.shape[0]
     h, w = stack_zcyx.shape[2], stack_zcyx.shape[3]
 
+    has_lut = lut_eff is not None and lut_force is not None
+    eff_floor = (eff_floor_from_force_ceiling(force_ceiling_pn, lut_eff, lut_force)
+                 if has_lut else 0.0)
+
     fc_vol      = np.zeros((nz, h, w), dtype=np.float64)
     eff_vol     = np.zeros((nz, h, w), dtype=np.float64)
-    force_vol   = np.zeros((nz, h, w), dtype=np.float64)
     weight_vol  = np.zeros((nz, h, w), dtype=np.float64)
+    valid_vol   = np.zeros((nz, h, w), dtype=bool)
     clover_vol  = np.zeros((nz, h, w), dtype=np.float32)
 
+    def _prep(img):
+        """Background-subtract when enabled; otherwise just float + clip."""
+        if background_subtract_fret:
+            return background_subtract(img)
+        return np.clip(np.asarray(img, dtype=np.float64), 0, None)
+
+    n_sat_fret = 0
     for z in range(nz):
-        idd = background_subtract(stack_zcyx[z, ch_clover])
-        iaa = background_subtract(stack_zcyx[z, ch_ruby]).astype(np.float64)
+        raw_clover = stack_zcyx[z, ch_clover]
+        raw_fret   = stack_zcyx[z, ch_fret]
+        raw_ruby   = stack_zcyx[z, ch_ruby]
+        # Saturation must be read off the raw stack: after background
+        # subtraction no pixel can still be at 65535, so a post-subtraction
+        # test never fires on data with a non-zero camera offset.
+        sat = ((raw_clover >= 65535) | (raw_fret >= 65535) | (raw_ruby >= 65535))
+        n_sat_fret += int(sat.sum())
+
+        idd = _prep(raw_clover)
+        iaa = _prep(raw_ruby).astype(np.float64)
         result = fret_correct(
             idd,
-            background_subtract(stack_zcyx[z, ch_fret]),
+            _prep(raw_fret),
             iaa,
             lut_eff=lut_eff, lut_force=lut_force,
+            eff_floor=eff_floor, sat_mask=sat,
             **fret_params
         )
         fc_vol[z]     = result['fc']
         eff_vol[z]    = result['eff']
-        force_vol[z]  = result['force']
-        weight_vol[z] = np.clip(iaa, 0, None)
+        valid_vol[z]  = result['valid']
+        # Weight only by voxels FRET correction accepted. Weighting by raw
+        # acceptor brightness lets sub-threshold voxels — whose efficiency was
+        # forced to 0 — vote in the mean and drag it toward the LUT asymptote.
+        weight_vol[z] = np.clip(iaa, 0, None) * result['valid']
         clover_vol[z] = np.clip(idd, 0, None)
+
+    if n_sat_fret:
+        print(f"[Projection] WARNING: {n_sat_fret} saturated FRET-channel "
+              f"voxel(s) excluded ({100.0 * n_sat_fret / (nz * h * w):.3f}%)")
 
     col_zyx   = stack_zcyx[:, ch_ecm  ].astype(np.float32)
     actin_zyx = stack_zcyx[:, ch_actin].astype(np.float32)
 
-    collagen = col_zyx.sum(axis=0).astype(np.float32)
-    actinin  = project_actinin(col_zyx, actin_zyx, actin_filter, filter_params)
+    for label, arr in (('collagen/ECM', col_zyx), ('actinin', actin_zyx)):
+        n_sat = int((arr >= 65535).sum())
+        if n_sat:
+            print(f"[Projection] WARNING: {label} channel saturated in "
+                  f"{n_sat} voxel(s) ({100.0 * n_sat / arr.size:.3f}%) — "
+                  f"intensity-based features there are clipped")
 
-    if apply_post_correction:
+    collagen = col_zyx.sum(axis=0).astype(np.float32)
+    actinin  = project_actinin(col_zyx, actin_zyx, actin_filter, filter_params,
+                               ecm_is_real=ecm_is_real)
+
+    if apply_post_correction and ecm_is_real:
         alpha_2d = estimate_alpha_2d(collagen, actinin)
         actinin  = np.clip(
             actinin - alpha_2d * collagen, 0, None).astype(np.float32)
         print(f"[Projection] 2-D post-correction alpha={alpha_2d:.4f}")
+    elif apply_post_correction:
+        print("[Projection] 2-D post-correction skipped (ecm_is_real=False)")
 
     if collagen_suppress and ecm_is_real:
         actinin = _collagen_guided_suppress(collagen, actinin)
@@ -334,19 +412,24 @@ def project_channels(stack_zcyx, fret_params, lut_eff, lut_force,
     if fret_projection == 'weighted_mean':
         fc_2d  = _fret_weighted_mean(fc_vol,  weight_vol)
         eff_2d = _fret_weighted_mean(eff_vol, weight_vol)
-        # Compute force from projected efficiency (not weighted mean of per-slice
-        # force) to avoid nonlinearity error from averaging through the LUT.
-        force_2d = np.zeros_like(eff_2d)
-        pos = eff_2d > 0
-        if lut_eff is not None and lut_force is not None:
-            force_2d[pos] = np.interp(eff_2d[pos], lut_eff, lut_force)
         print(f"[Projection] FRET weighted-mean projection "
-              f"(weight=ruby, {nz} slices)")
+              f"(weight=ruby x valid, {nz} slices)")
     else:
-        fc_2d    = np.max(fc_vol,    axis=0).astype(np.float32)
-        eff_2d   = np.max(eff_vol,   axis=0).astype(np.float32)
-        force_2d = np.max(force_vol, axis=0).astype(np.float32)
+        fc_2d  = np.max(fc_vol, axis=0).astype(np.float32)
+        # Max over valid voxels only; all-invalid pixels stay NaN.
+        masked_eff = np.where(valid_vol, eff_vol, np.nan)
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore', category=RuntimeWarning)
+            eff_2d = np.nanmax(masked_eff, axis=0).astype(np.float32)
         print(f"[Projection] FRET max projection ({nz} slices)")
+
+    # Force comes from the projected efficiency, not a projection of per-slice
+    # force: averaging through the nonlinear LUT would bias the result.
+    if has_lut:
+        force_2d = eff_to_force(
+            eff_2d, lut_eff, lut_force, eff_floor=eff_floor).astype(np.float32)
+    else:
+        force_2d = np.zeros_like(eff_2d)
 
     result_dict = {
         'collagen': collagen,

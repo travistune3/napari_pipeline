@@ -15,5 +15,6 @@ dependencies:
     - tifffile
     - pandas
     - matplotlib
+    - seaborn
     - skan
     - astropy

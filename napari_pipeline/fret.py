@@ -58,6 +58,71 @@ def load_force_lut(path):
     return data[:, 0], data[:, 1]
 
 
+def eff_floor_from_force_ceiling(force_ceiling_pn, lut_eff, lut_force):
+    """
+    Efficiency below which the force LUT is not trusted, from a max force.
+
+    The LUT is near-vertical at low efficiency (E=0.05 -> 12.9 pN,
+    E=0.01 -> 37.9 pN, E=0 -> 64.1 pN), so a few counts of donor noise read as
+    tens of pN.  Callers pick a maximum *reportable* force — the top of the
+    band the sensor is actually calibrated for — and everything below the
+    corresponding efficiency is reported as "not measurable" (NaN) rather than
+    as an enormous force.
+
+    Parameters
+    ----------
+    force_ceiling_pn : float
+        Maximum reportable force in pN.  ``0`` (or None) disables the ceiling
+        and returns a floor of 0.0.
+    lut_eff, lut_force : np.ndarray
+        Force lookup table arrays from :func:`load_force_lut`.  ``lut_eff``
+        increases; ``lut_force`` decreases with it.
+
+    Returns
+    -------
+    float
+        Efficiency floor.  For the Clover-mRuby2 (GGSGGS)7 LUT, a 7 pN
+        ceiling gives ~0.150.
+    """
+    if not force_ceiling_pn:
+        return 0.0
+    # np.interp needs an increasing x; lut_force decreases with eff, so invert
+    # on the reversed arrays.
+    return float(np.interp(force_ceiling_pn, lut_force[::-1], lut_eff[::-1]))
+
+
+def eff_to_force(eff, lut_eff, lut_force, eff_floor=0.0):
+    """
+    Convert FRET efficiency to force via the LUT, NaN where not measurable.
+
+    This is the only place efficiency is inverted through the LUT, so the
+    "unmeasurable" convention stays consistent everywhere.
+
+    Parameters
+    ----------
+    eff : np.ndarray
+        FRET efficiency.
+    lut_eff, lut_force : np.ndarray
+        Force lookup table arrays.
+    eff_floor : float
+        Efficiency at or below which no force is reported.  ``0.0`` still
+        excludes exact zeros, which removes the old clip-then-skip
+        discontinuity where E=0 read as 0 pN but E=1e-6 read as 64 pN.
+
+    Returns
+    -------
+    np.ndarray float64
+        Force in pN; ``np.nan`` where efficiency is non-finite or at/below
+        ``eff_floor``.
+    """
+    eff = np.asarray(eff, dtype=np.float64)
+    force = np.full(eff.shape, np.nan, dtype=np.float64)
+    with np.errstate(invalid='ignore'):
+        measurable = np.isfinite(eff) & (eff > eff_floor)
+    force[measurable] = np.interp(eff[measurable], lut_eff, lut_force)
+    return force
+
+
 def background_subtract(image, method='mode', bin_size=10):
     """
     Mode-based background subtraction replicating MATLAB bs_ff.m behavior.
@@ -94,7 +159,8 @@ def background_subtract(image, method='mode', bin_size=10):
 
 
 def fret_correct(idd, dxam, iaa, abt, dbt, G, venus_thres,
-                 leave_neg=False, lut_eff=None, lut_force=None):
+                 leave_neg=False, lut_eff=None, lut_force=None,
+                 eff_floor=0.0, sat_mask=None):
     """
     Compute corrected FRET, efficiency, and force from donor/FRET/acceptor images.
 
@@ -120,17 +186,33 @@ def fret_correct(idd, dxam, iaa, abt, dbt, G, venus_thres,
         1D efficiency values from force LUT.
     lut_force : np.ndarray, optional
         1D force values from force LUT.
+    eff_floor : float
+        Efficiency at or below which force is reported as NaN rather than
+        read off the near-vertical bottom of the LUT.  See
+        :func:`eff_floor_from_force_ceiling`.
+    sat_mask : np.ndarray bool, optional
+        Pre-computed camera-saturation mask.  Pass this when the inputs have
+        already been background-subtracted — a subtracted image can never
+        reach 65535, so the internal fallback below would never fire.
 
     Returns
     -------
-    dict with keys 'fc', 'eff', 'force' (each 2D np.ndarray).
+    dict with keys 'fc', 'eff', 'force', 'valid' (each 2D np.ndarray).
+        'valid' is the boolean complement of the exclusion mask: True where
+        the pixel was measurable (acceptor above threshold, not saturated).
+        'force' is NaN wherever no force could be measured.
     """
     idd = idd.astype(np.float64)
     dxam = dxam.astype(np.float64)
     iaa = iaa.astype(np.float64)
 
-    # Overexposure mask: saturated pixels
-    over_mask = (idd >= 65535) | (dxam >= 65535) | (iaa >= 65535)
+    # Overexposure mask: saturated pixels. Must be derived from the *raw*
+    # stack — after background subtraction nothing reaches 65535, so the
+    # fallback here only fires when the caller passes unsubtracted images.
+    if sat_mask is not None:
+        over_mask = np.asarray(sat_mask, dtype=bool)
+    else:
+        over_mask = (idd >= 65535) | (dxam >= 65535) | (iaa >= 65535)
     # Underexposure mask: acceptor below threshold
     under_mask = iaa < venus_thres
     # Combined exclusion mask
@@ -155,17 +237,17 @@ def fret_correct(idd, dxam, iaa, abt, dbt, G, venus_thres,
         eff = np.clip(eff, 0, 1)
         fc = np.clip(fc, 0, None)
 
-    # Force lookup — only where eff > 0; eff=0 (no signal) stays at 0 force
-    force = np.zeros_like(eff)
-    if lut_eff is not None and lut_force is not None:
-        pos = eff > 0
-        force[pos] = np.interp(eff[pos], lut_eff, lut_force)
-
-    # Zero excluded regions
+    # Zero excluded regions before the force lookup so excluded pixels fall
+    # below the floor and come back as NaN ("not measurable"), never as the
+    # LUT's E=0 asymptote.
     fc[exclude] = 0.0
     eff[exclude] = 0.0
-    force[exclude] = 0.0
 
-    return {'fc': fc, 'eff': eff, 'force': force}
+    if lut_eff is not None and lut_force is not None:
+        force = eff_to_force(eff, lut_eff, lut_force, eff_floor=eff_floor)
+    else:
+        force = np.zeros_like(eff)
+
+    return {'fc': fc, 'eff': eff, 'force': force, 'valid': ~exclude}
 
 

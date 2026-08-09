@@ -1,17 +1,34 @@
 # =============================================================================
 # Data directories (large raw/processed image files — not tracked)
 # =============================================================================
+# Real project folders are LOCAL ONLY. They hold raw stacks, segmented output
+# and trained classifiers — tens of GB, and a single stack exceeds GitHub's
+# 100 MB file limit. `project_folder*` covers project_folder/,
+# project_folder_fall_2025/, project_folder_bella_summer_2026/ and any future
+# sibling. The tracked example of this layout is project_template/, which
+# contains no image data.
+project_folder*/
+
+# Any other directory of images/results, wherever it sits.
 images/
+!project_template/images/
 Force_verify/
 output/*
 !output/.gitkeep
 notebooks/
 old_segmentation/
 2nd_project/
-project_folder/classifier.pkl
-project_folder/images/**/*.tif
-project_folder/output/*
-!project_folder/output/.gitkeep
+bella_cf_decm_251014/
+
+# Local-only working material: lab records and the written audit.
+docs/
+misc/
+
+# Belt and braces: these are always too large for git, wherever they appear.
+# (A pattern containing a slash is anchored to this file's directory, which is
+# why the "output/*" rule above never covered <project>/output/.)
+*.pkl
+*_segmented.tiff
 
 
 # =============================================================================
@@ -58,11 +75,26 @@ Thumbs.db
 desktop.ini
 
 # =============================================================================
+# Scratch work & one-off diagnostics
+# -------
+# Convention: throwaway scripts, diagnostic dumps and their outputs go in
+# scratch/ so they can never be committed by accident.
+# =============================================================================
+scratch/
+scratchpad/
+sandbox/
+tmp/
+temp/
+diagnostics/
+
+# =============================================================================
 # Logs & temp files
 # =============================================================================
 *.log
 *.tmp
 *.bak
+*.orig
+*.rej
 
 # =============================================================================
 # Jupyter

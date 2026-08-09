@@ -14,7 +14,10 @@ Per-class feature channels:
 Feature set per primary channel: 7 physical scales x 8 features = 56.
   Per scale: Gaussian, gradient magnitude, LoG, DoG,
              2 Hessian eigenvalues, 2 structure-tensor eigenvalues.
-Pixel size: 0.18 um/px (isotropic 2-D).
+Pixel size: isotropic 2-D, in um/px. Each PixelClassifier instance carries its
+own pixel_size_um (set at construction from the project's params.json,
+persisted with the saved model) so um-scale features stay physically correct
+across datasets shot at different magnifications/cameras.
 
 Annotation format: (H, W, 3) uint8 per-class label array.
   Channel 0 = ECM, 1 = Cell, 2 = Adhesion.
@@ -42,7 +45,8 @@ def _worker_count():
     return max(1, physical - 2)
 
 
-_PIXEL_SIZE_UM = 0.18   # isotropic pixel size in um
+DEFAULT_PIXEL_SIZE_UM = 0.18   # fallback isotropic pixel size in um, matches
+                                # the original cardiomyocyte dataset's calibration
 
 # Ilastik-matched scales (um): 0.3, 0.7, 1.0, 1.6, 3.5, 5.0, 10.0
 SCALES_UM = [0.3, 0.7, 1.0, 1.6, 3.5, 5.0, 10.0]
@@ -68,7 +72,7 @@ CLASS_NAMES    = ['ecm', 'cell', 'adhesion']
 # Feature extraction
 # ---------------------------------------------------------------------------
 
-def _features_for_channel_2d(img, sigma_um):
+def _features_for_channel_2d(img, sigma_um, pixel_size_um=DEFAULT_PIXEL_SIZE_UM):
     """Compute 8 isotropic 2-D features for one channel image.
 
     0: Gaussian
@@ -78,7 +82,7 @@ def _features_for_channel_2d(img, sigma_um):
     4-5: Hessian eigenvalues
     6-7: Structure tensor eigenvalues
     """
-    sigma_px = sigma_um / _PIXEL_SIZE_UM
+    sigma_px = sigma_um / pixel_size_um
     H, W = img.shape
     out = np.empty((H, W, _N_PER_SCALE_2D), dtype=np.float32)
 
@@ -113,13 +117,16 @@ def _features_for_channel_2d(img, sigma_um):
     return out
 
 
-def compute_features_2d_1ch(img):
+def compute_features_2d_1ch(img, pixel_size_um=DEFAULT_PIXEL_SIZE_UM):
     """
     Compute 28-feature map for a single 2-D channel (parallelized).
 
     Parameters
     ----------
     img : (H, W) array-like
+    pixel_size_um : float
+        Isotropic pixel size in um, used to convert the physical SCALES_UM
+        sigmas to pixel-space.
 
     Returns
     -------
@@ -132,7 +139,7 @@ def compute_features_2d_1ch(img):
              for sc_idx, sigma_um in enumerate(SCALES_UM)]
 
     results = Parallel(n_jobs=_worker_count(), prefer="threads")(
-        delayed(_features_for_channel_2d)(img, sigma)
+        delayed(_features_for_channel_2d)(img, sigma, pixel_size_um)
         for _, sigma in tasks
     )
 
@@ -143,9 +150,9 @@ def compute_features_2d_1ch(img):
     return out
 
 
-def _proba_features_for_scale(proba, sigma_um):
+def _proba_features_for_scale(proba, sigma_um, pixel_size_um=DEFAULT_PIXEL_SIZE_UM):
     """Gaussian + gradient magnitude at one scale for an adhesion-proba map."""
-    sigma_px = sigma_um / _PIXEL_SIZE_UM
+    sigma_px = sigma_um / pixel_size_um
     H, W = proba.shape
     out = np.empty((H, W, 2), dtype=np.float32)
     out[..., 0] = gaussian_filter(proba, sigma_px)
@@ -155,7 +162,7 @@ def _proba_features_for_scale(proba, sigma_um):
     return out
 
 
-def _features_adhesion_proba_2d(proba):
+def _features_adhesion_proba_2d(proba, pixel_size_um=DEFAULT_PIXEL_SIZE_UM):
     """
     Build (H, W, 6) feature stack from an adhesion probability map.
 
@@ -167,7 +174,7 @@ def _features_adhesion_proba_2d(proba):
     H, W = proba.shape
 
     results = Parallel(n_jobs=_worker_count(), prefer="threads")(
-        delayed(_proba_features_for_scale)(proba, sigma_um)
+        delayed(_proba_features_for_scale)(proba, sigma_um, pixel_size_um)
         for sigma_um in ADHESION_PROBA_SCALES_UM
     )
 
@@ -177,13 +184,16 @@ def _features_adhesion_proba_2d(proba):
     return out
 
 
-def compute_features_2d(img0, img1):
+def compute_features_2d(img0, img1, pixel_size_um=DEFAULT_PIXEL_SIZE_UM):
     """
     Compute 56-feature map for a 2-D channel pair (parallelized).
 
     Parameters
     ----------
     img0, img1 : (H, W) array-like
+    pixel_size_um : float
+        Isotropic pixel size in um, used to convert the physical SCALES_UM
+        sigmas to pixel-space.
 
     Returns
     -------
@@ -199,7 +209,7 @@ def compute_features_2d(img0, img1):
              for sc_idx, sigma_um in enumerate(SCALES_UM)]
 
     results = Parallel(n_jobs=_worker_count(), prefer="threads")(
-        delayed(_features_for_channel_2d)(img, sigma)
+        delayed(_features_for_channel_2d)(img, sigma, pixel_size_um)
         for _, _, img, sigma in tasks
     )
 
@@ -228,25 +238,31 @@ class PixelClassifier:
     ----------------
     clf = PixelClassifier()
     clf.add_volume(key, col_2d, actin_2d, clover_2d=clover)
-    clf.add_annotations(key, ann_hw4)    # (H, W, 4) multi-hot
+    clf.add_annotations(key, ann_hw3)    # (H, W, 3) per-class labels
     clf.train()
     pred = clf.predict(col_2d, actin_2d, clover_2d=clover)  # {'ecm': (H,W), ...}
     clf.save('model.pkl')
     """
 
-    _VERSION = 12   # 12 = optional nuclei channel for cell features
+    # 13 = projections changed underneath the features: the FRET exclusion
+    #      mask now gates the projection weights, background subtraction is
+    #      honoured, and alpha correction is skipped when the ECM channel is a
+    #      proxy. A v12 model was fitted on different inputs than it would now
+    #      be asked to predict on, so it is rejected rather than silently used.
+    _VERSION = 13
 
-    def __init__(self):
+    def __init__(self, pixel_size_um=DEFAULT_PIXEL_SIZE_UM):
         self._rfs = {name: RandomForestClassifier(
             n_estimators=200, n_jobs=_worker_count(), random_state=42,
             class_weight='balanced', min_samples_leaf=10, max_features='sqrt')
             for name in CLASS_NAMES}
+        self.pixel_size_um: float = pixel_size_um
         self._trained_classes: set = set()
         self._force_threshold: float = 0.0
         self._force_top_percentile: float = 100.0
         self._min_force_size: int = 0
         self._volumes:     dict = {}   # key -> (col_2d, actin_2d, clover_2d|None, nuclei_2d|None)
-        self._annotations: dict = {}   # key -> (H, W, 4) uint8 multi-hot
+        self._annotations: dict = {}   # key -> (H, W, 3) uint8 per-class
         self._feat_cache:  dict = {}   # f"{key}:{class_name}" -> flat features
         self._feat_cache_order: list = []
         self._feat_cache_max: int = 9  # 3 volumes × 3 classes
@@ -294,7 +310,7 @@ class PixelClassifier:
         t0 = time.perf_counter()
 
         if class_name == 'ecm':
-            feats = compute_features_2d_1ch(col_2d)
+            feats = compute_features_2d_1ch(col_2d, self.pixel_size_um)
             flat = feats.reshape(-1, feats.shape[-1]).astype(np.float32)
             del feats
         elif class_name == 'cell':
@@ -305,19 +321,19 @@ class PixelClassifier:
                     "cell features require adhesion RF to be trained first; "
                     "provide adhesion annotations and train adhesion before cell")
             cell_ch0 = nuclei_2d if nuclei_2d is not None else col_2d
-            base = compute_features_2d(cell_ch0, actin_2d)
+            base = compute_features_2d(cell_ch0, actin_2d, self.pixel_size_um)
             adh_flat = self._get_features(key, 'adhesion')
             proba_flat = self._rfs['adhesion'].predict_proba(adh_flat)[:, 1]
             H, W = col_2d.shape
             proba_2d = proba_flat.reshape(H, W).astype(np.float32)
-            stack = _features_adhesion_proba_2d(proba_2d)
+            stack = _features_adhesion_proba_2d(proba_2d, self.pixel_size_um)
             feats = np.concatenate([base, stack], axis=-1)
             flat = feats.reshape(-1, feats.shape[-1]).astype(np.float32)
             del feats, base, stack
         else:  # adhesion
             if clover_2d is None:
                 raise ValueError(f"adhesion requires clover_2d for volume {key}")
-            feats = compute_features_2d_1ch(clover_2d)
+            feats = compute_features_2d_1ch(clover_2d, self.pixel_size_um)
             flat = feats.reshape(-1, feats.shape[-1]).astype(np.float32)
             del feats
 
@@ -356,7 +372,7 @@ class PixelClassifier:
         self._annotations[str(path_key)] = arr
 
     def get_annotations(self, path_key):
-        """Returns (H, W, 4) uint8 or None."""
+        """Returns the stored (H, W, 3) uint8 annotation array, or None."""
         return self._annotations.get(str(path_key))
 
     def annotation_keys(self):
@@ -553,7 +569,7 @@ class PixelClassifier:
                 return self._feat_cache[cache_key]
             print(f"[PixelClassifier] Computing features for prediction ({name}) ...")
             if name == 'ecm':
-                feats = compute_features_2d_1ch(col)
+                feats = compute_features_2d_1ch(col, self.pixel_size_um)
                 flat_f = feats.reshape(-1, feats.shape[-1]).astype(np.float32)
                 del feats
             elif name == 'adhesion':
@@ -561,7 +577,7 @@ class PixelClassifier:
                     raise ValueError(
                         "adhesion prediction requires clover_2d (no fallback)")
                 feats = compute_features_2d_1ch(
-                    np.asarray(clover_2d, dtype=np.float32))
+                    np.asarray(clover_2d, dtype=np.float32), self.pixel_size_um)
                 flat_f = feats.reshape(-1, feats.shape[-1]).astype(np.float32)
                 del feats
             else:  # cell — needs adhesion proba stack
@@ -571,16 +587,27 @@ class PixelClassifier:
                         "(cell features stack adhesion-proba channels)")
                 cell_ch0 = (np.asarray(nuclei_2d, dtype=np.float32)
                             if nuclei_2d is not None else col)
-                base = compute_features_2d(cell_ch0, actin)
+                base = compute_features_2d(cell_ch0, actin, self.pixel_size_um)
                 adh_flat = _features_for('adhesion')
                 proba_flat = self._rfs['adhesion'].predict_proba(adh_flat)[:, 1]
                 proba_2d = proba_flat.reshape(H, W).astype(np.float32)
-                stack = _features_adhesion_proba_2d(proba_2d)
+                stack = _features_adhesion_proba_2d(proba_2d, self.pixel_size_um)
                 feats = np.concatenate([base, stack], axis=-1)
                 flat_f = feats.reshape(-1, feats.shape[-1]).astype(np.float32)
                 del feats, base, stack
             if cache_key:
+                # Register with the LRU order and evict, exactly as
+                # _get_features does. Writing to _feat_cache without touching
+                # _feat_cache_order makes the entry permanently ineligible for
+                # eviction — ~493 MB retained per reviewed image.
                 self._feat_cache[cache_key] = flat_f
+                if cache_key in self._feat_cache_order:
+                    self._feat_cache_order.remove(cache_key)
+                self._feat_cache_order.append(cache_key)
+                while len(self._feat_cache_order) > self._feat_cache_max:
+                    old = self._feat_cache_order.pop(0)
+                    self._feat_cache.pop(old, None)
+                    print(f"[PixelClassifier] Evicted feature cache for {old}")
             return flat_f
 
         # Order matters: adhesion before cell so cell can reuse adhesion features
@@ -607,6 +634,7 @@ class PixelClassifier:
         """Save all RF weights, annotations, and volume store via joblib."""
         joblib.dump({
             'version':            self._VERSION,
+            'pixel_size_um':      self.pixel_size_um,
             'rfs':                self._rfs,
             'trained_classes':    self._trained_classes,
             'force_threshold':       self._force_threshold,
@@ -624,13 +652,17 @@ class PixelClassifier:
         payload = joblib.load(str(path))
         version = payload.get('version', 1)
 
-        if version != 12:
+        if version != cls._VERSION:
             raise ValueError(
-                f"Model at '{path}' is version {version}. "
-                f"Version 12 (nuclei-aware cell features) is required — please retrain."
+                f"Model at '{path}' is version {version}, but version "
+                f"{cls._VERSION} is required — please retrain. The projection "
+                f"feeding the classifier changed (FRET-masked projection "
+                f"weights, honoured background subtraction, ECM-proxy-aware "
+                f"alpha correction), so this model's features no longer match "
+                f"what it would be asked to predict on."
             )
 
-        clf = cls()
+        clf = cls(pixel_size_um=payload.get('pixel_size_um', DEFAULT_PIXEL_SIZE_UM))
         clf._rfs                = payload['rfs']
         clf._trained_classes    = payload.get('trained_classes', set())
         clf._force_threshold      = float(payload.get('force_threshold', 0.0))
@@ -640,5 +672,6 @@ class PixelClassifier:
         clf._volumes            = payload.get('volumes', {})
         print(f"[PixelClassifier] Loaded from {path} "
               f"(trained: {sorted(clf._trained_classes)}, "
-              f"has_nuclei: {clf.has_nuclei})")
+              f"has_nuclei: {clf.has_nuclei}, "
+              f"pixel_size_um: {clf.pixel_size_um})")
         return clf

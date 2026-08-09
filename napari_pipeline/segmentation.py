@@ -9,8 +9,27 @@ force masking, and 7-channel output assembly.
 import numpy as np
 import scipy.ndimage
 from skimage.measure import label, regionprops
-from skimage.morphology import skeletonize, binary_closing, disk
+from skimage.morphology import skeletonize, closing, disk
 from skimage.segmentation import relabel_sequential
+
+# Pixel size the built-in area/radius defaults below (min_cell_area=5000,
+# min_adhesion_area=15, cell_closing_radius=5, cell_min_d_max=8) were tuned
+# at. Datasets shot at a different um/px need these rescaled — see
+# scale_px_area / scale_px_linear — so the same *physical* structure size is
+# used regardless of camera/magnification.
+REFERENCE_PIXEL_SIZE_UM = 0.18
+
+
+def scale_px_linear(value_px, pixel_size_um, reference_pixel_size_um=REFERENCE_PIXEL_SIZE_UM):
+    """Rescale a pixel-space length (e.g. a radius) tuned at reference_pixel_size_um
+    to the equivalent pixel count at pixel_size_um, preserving physical size."""
+    return value_px * (reference_pixel_size_um / pixel_size_um)
+
+
+def scale_px_area(value_px2, pixel_size_um, reference_pixel_size_um=REFERENCE_PIXEL_SIZE_UM):
+    """Rescale a pixel-space area tuned at reference_pixel_size_um to the
+    equivalent pixel count at pixel_size_um, preserving physical area."""
+    return value_px2 * (reference_pixel_size_um / pixel_size_um) ** 2
 
 
 def compute_force_intensity(force_raw, adhesion_labels):
@@ -30,8 +49,63 @@ def compute_force_intensity(force_raw, adhesion_labels):
         force_raw values inside adhesion regions, zero outside.
         Downstream consumers derive mean/max/median via regionprops
         rather than reading a pre-averaged value.
+
+        The three states are unambiguous because the force LUT bottoms out at
+        0.0986 pN — a real measured force can never be exactly 0:
+            0.0    — not inside an adhesion
+            NaN    — inside an adhesion, force not measurable
+            finite — inside an adhesion, measured force in pN
+        NaN propagates through the np.where, which is intentional.
     """
     return np.where(adhesion_labels > 0, force_raw, 0.0).astype(force_raw.dtype)
+
+
+def _merge_small_fragments(labels, min_area):
+    """
+    Merge sub-threshold labelled fragments into the neighbour they touch.
+
+    Watershed over-segmentation leaves slivers along the ridge between two
+    cells. Deleting them outright punches holes into otherwise-valid cells, so
+    a fragment that touches another label is absorbed into its nearest
+    neighbour (same nearest-label EDT pattern as :func:`_split_fused_cells`);
+    only genuinely isolated fragments — real debris — are removed.
+
+    Parameters
+    ----------
+    labels : ndarray int32 (H, W)
+        Instance labels; modified in place and returned.
+    min_area : float
+        Fragments smaller than this (px²) are merged or deleted.
+
+    Returns
+    -------
+    ndarray int32 (H, W)
+    """
+    small = [r.label for r in regionprops(labels) if r.area < min_area]
+    if not small:
+        return labels
+
+    survivors = np.where(np.isin(labels, small), 0, labels)
+    if not survivors.any():
+        # Nothing large enough survives — every fragment is isolated debris.
+        labels[np.isin(labels, small)] = 0
+        return labels
+
+    _, idx = scipy.ndimage.distance_transform_edt(
+        survivors == 0, return_indices=True,
+    )
+    nearest = survivors[idx[0], idx[1]]
+
+    structure = np.ones((3, 3), dtype=bool)
+    for lbl in small:
+        frag = labels == lbl
+        border = scipy.ndimage.binary_dilation(frag, structure) & ~frag
+        if survivors[border].any():
+            # Touches a surviving cell — absorb rather than punch a hole.
+            labels[frag] = nearest[frag]
+        else:
+            labels[frag] = 0
+    return labels
 
 
 def _split_fused_cells(blob, min_cell_area, erode_frac, min_peak_ratio,
@@ -156,31 +230,45 @@ def _instance_cells(cell_filled, min_cell_area,
                 labels[r0:r1, c0:c1][split == lobe_id] = next_label
                 next_label += 1
 
-        for region in regionprops(labels):
-            if region.area < min_cell_area:
-                labels[labels == region.label] = 0
+        # Post-split cleanup: an under-sized lobe here is a split artifact
+        # inside a real cell, not debris (that was already removed above), so
+        # merge it back into its neighbour instead of zeroing it.
+        labels = _merge_small_fragments(labels, min_cell_area)
 
     labels, _, _ = relabel_sequential(labels)
     return labels.astype(np.int32)
 
 
-def _instance_cells_nuclear(cell_filled, nuclei_2d, ecm_pred, min_cell_area):
+def _instance_cells_nuclear(cell_filled, nuclei_2d, ecm_pred, min_cell_area,
+                            pixel_size_um=REFERENCE_PIXEL_SIZE_UM):
     """
     Nuclear-seeded watershed for cell instance segmentation.
 
     Uses nuclear peaks as watershed seeds so each nucleus generates exactly
     one cell label.  ECM-contaminated nuclei are suppressed before seeding.
     Falls back to _instance_cells when no seeds are found.
+
+    The seed-smoothing sigma and minimum seed separation are expressed in
+    *reference* pixels (tuned at REFERENCE_PIXEL_SIZE_UM) and pegged to
+    pixel_size_um so the same physical nucleus spacing is enforced regardless
+    of camera/magnification.
     """
     from scipy.ndimage import gaussian_filter
     from skimage.feature import peak_local_max
     from skimage.segmentation import watershed
 
-    nuclei_clean = np.asarray(nuclei_2d, dtype=np.float32) * (ecm_pred == 0)
-    nuclei_smooth = gaussian_filter(nuclei_clean, sigma=3.0)
+    seed_sigma = scale_px_linear(3.0, pixel_size_um)
+    seed_min_distance = max(1, int(round(scale_px_linear(20, pixel_size_um))))
 
+    nuclei_clean = np.asarray(nuclei_2d, dtype=np.float32) * (ecm_pred == 0)
+    nuclei_smooth = gaussian_filter(nuclei_clean, sigma=seed_sigma)
+
+    # exclude_border=False: the default drops peaks within min_distance of the
+    # frame edge, so an edge nucleus produces no seed and its cell either
+    # merges into a neighbour or disappears.
     coords = peak_local_max(
-        nuclei_smooth, min_distance=20,
+        nuclei_smooth, min_distance=seed_min_distance,
+        exclude_border=False,
         labels=cell_filled.astype(bool))
 
     if len(coords) == 0:
@@ -193,9 +281,10 @@ def _instance_cells_nuclear(cell_filled, nuclei_2d, ecm_pred, min_cell_area):
     dist = scipy.ndimage.distance_transform_edt(cell_filled)
     labels = watershed(-dist, markers, mask=cell_filled).astype(np.int32)
 
-    for region in regionprops(labels):
-        if region.area < min_cell_area:
-            labels[labels == region.label] = 0
+    # Watershed fragments are slivers of real cells, not debris — absorb them
+    # into the neighbour they touch rather than zeroing them, which would
+    # leave holes in the surviving cell masks.
+    labels = _merge_small_fragments(labels, min_cell_area)
 
     labels, _, _ = relabel_sequential(labels)
     return labels.astype(np.int32)
@@ -284,7 +373,8 @@ def extract_masks(ecm_pred, cell_pred, adhesion_pred,
                   cell_closing_radius=5,
                   cell_erode_frac=0.6,
                   cell_min_peak_ratio=0.5,
-                  cell_min_d_max=8):
+                  cell_min_d_max=8,
+                  pixel_size_um=REFERENCE_PIXEL_SIZE_UM):
     """
     Post-process pixel classification output into analysis-ready masks.
 
@@ -335,11 +425,18 @@ def extract_masks(ecm_pred, cell_pred, adhesion_pred,
     # Cells: close striation gaps → fill holes → instance label
     cell_binary = cell_pred > 0
     if cell_closing_radius > 0:
-        cell_binary = binary_closing(cell_binary, disk(cell_closing_radius))
+        # Grayscale `closing` on a boolean image == binary closing; skimage
+        # deprecated `binary_closing` in 0.26 (removal in 0.28).
+        # disk() needs an int radius — a float (e.g. 4.15 from pixel-size
+        # rescaling) yields an even-sized footprint with no centre pixel,
+        # which shifts the closed mask by half a pixel.
+        cell_binary = closing(
+            cell_binary, disk(int(round(cell_closing_radius))))
     cell_filled = scipy.ndimage.binary_fill_holes(cell_binary)
     if nuclei_2d is not None:
         cell_labels = _instance_cells_nuclear(
-            cell_filled, nuclei_2d, ecm_pred, min_cell_area)
+            cell_filled, nuclei_2d, ecm_pred, min_cell_area,
+            pixel_size_um=pixel_size_um)
     else:
         cell_labels = _instance_cells(
             cell_filled, min_cell_area,
@@ -380,14 +477,6 @@ def extract_masks(ecm_pred, cell_pred, adhesion_pred,
     }
 
 
-def compute_force_mask(actinin, threshold):
-    """
-    Threshold actinin channel to create a binary force mask.
-    Retained for use by classical_segmentation.
-    """
-    return (actinin > threshold).astype(np.float32)
-
-
 def assemble_output(collagen, ecm_mask, ecm_skeleton, actinin,
                     cell_labels, force_intensity, adhesion_labels):
     """
@@ -424,7 +513,8 @@ def postprocess_pipeline(ecm_pred, cell_pred, adhesion_pred,
                          cell_closing_radius=5,
                          cell_erode_frac=0.6,
                          cell_min_peak_ratio=0.5,
-                         cell_min_d_max=8):
+                         cell_min_d_max=8,
+                         pixel_size_um=REFERENCE_PIXEL_SIZE_UM):
     """
     Run the full post-classification pipeline in one call.
 
@@ -473,6 +563,7 @@ def postprocess_pipeline(ecm_pred, cell_pred, adhesion_pred,
         cell_erode_frac=cell_erode_frac,
         cell_min_peak_ratio=cell_min_peak_ratio,
         cell_min_d_max=cell_min_d_max,
+        pixel_size_um=pixel_size_um,
     )
 
     force_intensity = compute_force_intensity(force, masks['adhesion_labels'])

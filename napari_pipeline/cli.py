@@ -1,7 +1,10 @@
-import runpy
-from pathlib import Path
+# -*- coding: utf-8 -*-
+"""Console-script entry point (``napari-pipeline``).
 
+The project is whatever directory you launch from, so run this from inside
+your project folder.
+"""
 
-def main():
-    pipeline_path = Path(__file__).parent.parent / 'pipeline.py'
-    runpy.run_path(str(pipeline_path), run_name='__main__')
+from .ui import main
+
+__all__ = ['main']

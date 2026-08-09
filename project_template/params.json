@@ -1,0 +1,19 @@
+{
+  "abt": 0.05338,
+  "dbt": 0.3769,
+  "G": 1.725,
+  "venus_thres": 100,
+  "leave_neg": false,
+  "background_subtract": true,
+  "force_ceiling_pn": 7.0,
+  "channels": {
+    "clover": 0,
+    "fret": 1,
+    "ruby": 2,
+    "ecm": 3,
+    "ecm_is_real": true,
+    "actinin": 4,
+    "nuclei": null
+  },
+  "pixel_size_um": 0.18
+}
