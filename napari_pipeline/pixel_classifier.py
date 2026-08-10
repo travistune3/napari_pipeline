@@ -244,12 +244,20 @@ class PixelClassifier:
     clf.save('model.pkl')
     """
 
+    # 15 = P2: collagen, actinin and nuclei are background-subtracted before
+    #      projection, like the FRET channels already were. Removes the camera
+    #      offset (~500 counts in the CF set, varying 10-60 counts between
+    #      images) from every intensity feature.
+    # 14 = sum -> mean projection for collagen, actinin, clover and nuclei.
+    #      Every feature is an absolute intensity, so this rescales all of them
+    #      by 1/n_slices (36-97x in the CF data). A v13 model would predict on
+    #      inputs ~50x dimmer than it was fitted on.
     # 13 = projections changed underneath the features: the FRET exclusion
     #      mask now gates the projection weights, background subtraction is
     #      honoured, and alpha correction is skipped when the ECM channel is a
     #      proxy. A v12 model was fitted on different inputs than it would now
     #      be asked to predict on, so it is rejected rather than silently used.
-    _VERSION = 13
+    _VERSION = 15
 
     def __init__(self, pixel_size_um=DEFAULT_PIXEL_SIZE_UM):
         self._rfs = {name: RandomForestClassifier(
@@ -656,10 +664,18 @@ class PixelClassifier:
             raise ValueError(
                 f"Model at '{path}' is version {version}, but version "
                 f"{cls._VERSION} is required — please retrain. The projection "
-                f"feeding the classifier changed (FRET-masked projection "
-                f"weights, honoured background subtraction, ECM-proxy-aware "
-                f"alpha correction), so this model's features no longer match "
-                f"what it would be asked to predict on."
+                f"feeding the classifier changed, so this model's features no "
+                f"longer match what it would be asked to predict on. "
+                f"v15: collagen/actinin/nuclei are background-subtracted "
+                f"before projection. v14: collagen/actinin/clover/nuclei are "
+                f"projected as a mean over Z rather than a sum, which rescales "
+                f"every intensity feature by 1/n_slices. "
+                f"v13: FRET-masked projection weights, "
+                f"honoured background subtraction, ECM-proxy-aware alpha "
+                f"correction. Retrain with "
+                f"docs/snippets/retrain_from_annotations.py — your painted "
+                f"annotations are stored in the model and are reused, so you "
+                f"do not need to re-paint."
             )
 
         clf = cls(pixel_size_um=payload.get('pixel_size_um', DEFAULT_PIXEL_SIZE_UM))

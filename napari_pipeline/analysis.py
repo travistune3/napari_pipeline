@@ -58,6 +58,46 @@ _SHOLL_RADII_REF = np.arange(10, 150, 20)  # 7 radii for Sholl analysis
 # with a fixed seed so the result is reproducible but not corner-biased.
 _SHOLL_MAX_CENTERS = 20
 
+# Adhesions rounder than this have no meaningful major axis — the principal-axis
+# fit returns an essentially uniform random angle — so alignment_angle is
+# reported NaN rather than noise.  1.5 is the conventional "measurably
+# elongated" cut; expose it as a parameter so it can be moved deliberately.
+DEFAULT_MIN_ASPECT_FOR_ALIGNMENT = 1.5
+
+
+# -----------------------------------------------------------------------
+# Physical units
+# -----------------------------------------------------------------------
+# Every raw measurement below is in pixels, because that is what regionprops
+# and the distance transforms return.  Pixels are not comparable across
+# datasets (0.18 um/px for the CM set, 0.2167 for the CF set — a 45% difference
+# in area), so each pixel-valued column gets a physical-unit twin.  The twin is
+# what METRIC_REGISTRY exposes; the pixel column stays so nothing silently
+# changes meaning and old outputs remain readable.
+#
+#   <name>          px       ->  <name>_um         um
+#   <name>          px^2     ->  <name>_um2        um^2
+#   <name>          1/px     ->  <name>_per_um     1/um
+#   <name>          1/px^2   ->  <name>_per_um2    1/um^2
+
+def _add_physical_units(df, pixel_size_um,
+                        linear=(), area=(), inv_linear=(), inv_area=()):
+    """Append um-valued twins of the named pixel-valued columns, in place."""
+    s = float(pixel_size_um)
+    for col in linear:
+        if col in df:
+            df[f'{col}_um'] = df[col] * s
+    for col in area:
+        if col in df:
+            df[f'{col}_um2'] = df[col] * s ** 2
+    for col in inv_linear:
+        if col in df:
+            df[f'{col}_per_um'] = df[col] / s
+    for col in inv_area:
+        if col in df:
+            df[f'{col}_per_um2'] = df[col] / s ** 2
+    return df
+
 
 def _extract(image_7ch):
     """Extract named channels from a (H, W, 7) array."""
@@ -195,7 +235,8 @@ def _adhesion_force_stats(force_int, adhesion_labels, min_valid_frac=0.5):
 # -----------------------------------------------------------------------
 
 def measure_adhesions(image_7ch, max_dist_to_cell=15,
-                      pixel_size_um=REFERENCE_PIXEL_SIZE_UM):
+                      pixel_size_um=REFERENCE_PIXEL_SIZE_UM,
+                      min_aspect_for_alignment=DEFAULT_MIN_ASPECT_FOR_ALIGNMENT):
     """
     Compute per-adhesion metrics from a single 7-channel image.
 
@@ -221,7 +262,12 @@ def measure_adhesions(image_7ch, max_dist_to_cell=15,
         cameras/magnifications.
     pixel_size_um : float
         Isotropic pixel size (um/px) of this dataset. All pixel-space
-        distance gates below are pegged to it.
+        distance gates below are pegged to it, and every pixel-valued column
+        gets a um-valued twin (``area_um2``, ``dist_to_ecm_um``, ...).
+    min_aspect_for_alignment : float
+        Adhesions rounder than this report ``alignment_angle`` as NaN — a
+        near-circular region has no reliable major axis, so the angle would be
+        noise. Set to 0 to disable the gate and recover the old behaviour.
     """
     # Peg every pixel-space distance gate to the dataset's pixel size so the
     # metrics measure the same physical neighbourhood regardless of um/px.
@@ -299,8 +345,15 @@ def measure_adhesions(image_7ch, max_dist_to_cell=15,
         # Alignment angle: adhesion orientation vs local ECM skeleton direction
         # Both angles computed with identical arctan2(row, col) convention to
         # avoid the reference-frame inversion bug from region.orientation.
+        #
+        # Gated on aspect ratio: for a near-circular adhesion the two principal
+        # eigenvalues are nearly equal, so which eigenvector is "major" is
+        # decided by noise and the resulting angle is uniform on [0, 90).
+        # Reporting that as a measurement puts pure noise into the ranked metric
+        # table and inflates the BH correction for every other metric.
         alignment_angle = np.nan
-        if skel_tree is not None and d_skel <= align_skel_gate:
+        if (skel_tree is not None and d_skel <= align_skel_gate
+                and ar >= min_aspect_for_alignment):
             centroid = np.array(region.centroid)
             nearby_idx = skel_tree.query_ball_point(centroid, r=align_ball_r)
             if len(nearby_idx) >= 3:
@@ -385,15 +438,19 @@ def measure_adhesions(image_7ch, max_dist_to_cell=15,
             'local_ecm_curvature': local_ecm_curvature,
         })
 
-    return pd.DataFrame(rows)
+    return _add_physical_units(
+        pd.DataFrame(rows), pixel_size_um,
+        linear=('dist_to_ecm', 'dist_to_skeleton', 'dist_to_cell',
+                'fiber_width'),
+        area=('area', 'total_force'),
+        inv_linear=('local_ecm_curvature',))
 
 
 # -----------------------------------------------------------------------
 # Per-cell metrics
 # -----------------------------------------------------------------------
 
-def measure_cells(image_7ch, min_cell_area=500,
-                  pixel_size_um=REFERENCE_PIXEL_SIZE_UM):
+def measure_cells(image_7ch, pixel_size_um=REFERENCE_PIXEL_SIZE_UM):
     """
     Compute per-cell metrics from a single 7-channel image.
 
@@ -407,15 +464,20 @@ def measure_cells(image_7ch, min_cell_area=500,
         orientation_coherence,
         ripleys_l
 
+    Every label present in channel 4 is measured. There is deliberately no
+    area filter here: :func:`~napari_pipeline.segmentation._instance_cells`
+    already dropped sub-threshold blobs at segmentation time, using the
+    ``min_cell_area`` recorded in ``batch_params.json``. A second, smaller
+    threshold at measurement time could only ever remove cells that are in the
+    segmented stack but absent from cells.csv — making the two disagree
+    silently — so the segmentation owns this decision outright.
+
     Parameters
     ----------
-    min_cell_area : float
-        Minimum cell area in *reference* px² (tuned at REFERENCE_PIXEL_SIZE_UM);
-        scaled to this dataset's pixel size via pixel_size_um.
     pixel_size_um : float
-        Isotropic pixel size (um/px) of this dataset.
+        Isotropic pixel size (um/px) of this dataset. Pegs the distance gates
+        and produces the um-valued metric columns.
     """
-    min_cell_area = scale_px_area(min_cell_area, pixel_size_um)
     ch = _extract(image_7ch)
     cell_labels = ch['cell_labels'].astype(np.int32)
     ecm_mask = ch['ecm_mask'] > 0
@@ -463,8 +525,6 @@ def measure_cells(image_7ch, min_cell_area=500,
             continue
         mask = cell_labels == cid
         area = int(mask.sum())
-        if area < min_cell_area:
-            continue
 
         # ECM coverage
         ecm_cov = float(np.logical_and(mask, ecm_mask).sum() / area)
@@ -627,7 +687,11 @@ def measure_cells(image_7ch, min_cell_area=500,
             'ripleys_l':             ripleys_l,
         })
 
-    return pd.DataFrame(rows)
+    return _add_physical_units(
+        pd.DataFrame(rows), pixel_size_um,
+        linear=('mean_adhesion_ecm_gap', 'ripleys_l'),
+        area=('area',),
+        inv_area=('adhesion_density', 'force_per_cell_area'))
 
 
 # -----------------------------------------------------------------------
@@ -742,7 +806,7 @@ def measure_ecm(image_7ch, pixel_size_um=REFERENCE_PIXEL_SIZE_UM):
         except Exception:
             pass
 
-    return {
+    out = {
         'ecm_area':          ecm_area,
         'skeleton_length':   skel_length,
         'mean_fiber_width':  mean_width,
@@ -754,6 +818,15 @@ def measure_ecm(image_7ch, pixel_size_um=REFERENCE_PIXEL_SIZE_UM):
         'sholl_auc':         sholl_auc,
         'sholl_peak':        sholl_peak,
     }
+    # Physical-unit twins — see _add_physical_units. This function returns a
+    # dict rather than a frame, so the same conversions are applied by hand.
+    s = float(pixel_size_um)
+    out['ecm_area_um2']           = out['ecm_area'] * s ** 2
+    out['skeleton_length_um']     = out['skeleton_length'] * s
+    out['mean_fiber_width_um']    = out['mean_fiber_width'] * s
+    out['mean_branch_length_um']  = out['mean_branch_length'] * s
+    out['branch_density_per_um2'] = out['branch_density'] / s ** 2
+    return out
 
 
 # -----------------------------------------------------------------------
@@ -762,11 +835,11 @@ def measure_ecm(image_7ch, pixel_size_um=REFERENCE_PIXEL_SIZE_UM):
 
 METRIC_REGISTRY = {
     # Per-cell
-    'Cell Area':                          ('cells', 'area'),
+    'Cell Area':                          ('cells', 'area_um2'),
     'Cell ECM Coverage':                  ('cells', 'ecm_coverage'),
     'Cell Adhesion Count':                ('cells', 'n_adhesions'),
-    'Adhesion Density':                   ('cells', 'adhesion_density'),
-    'Force per Cell Area':                ('cells', 'force_per_cell_area'),
+    'Adhesion Density':                   ('cells', 'adhesion_density_per_um2'),
+    'Force per Cell Area':                ('cells', 'force_per_cell_area_per_um2'),
     'Adhesions on ECM (fraction)':        ('cells', 'adhesions_on_ecm_frac'),
     'Cell Mean Force':                    ('cells', 'mean_force'),
     'Within-Cell Force Heterogeneity':    ('cells', 'force_std'),
@@ -775,30 +848,30 @@ METRIC_REGISTRY = {
     'Mean Force Off ECM':                 ('cells', 'mean_force_off_ecm'),
     'Force Direction vs ECM':             ('cells', 'ecm_alignment_cosine'),
     'Adhesion Orientation Agreement':     ('cells', 'orientation_coherence'),
-    'Adhesion ECM Embedding':             ('cells', 'mean_adhesion_ecm_gap'),
-    "Ripley's L (Adhesion Clustering)":   ('cells', 'ripleys_l'),
+    'Adhesion ECM Embedding':             ('cells', 'mean_adhesion_ecm_gap_um'),
+    "Ripley's L (Adhesion Clustering)":   ('cells', 'ripleys_l_um'),
     # Per-adhesion
-    'Adhesion Area':                      ('adhesions', 'area'),
-    'Adhesion Total Force':               ('adhesions', 'total_force'),
+    'Adhesion Area':                      ('adhesions', 'area_um2'),
+    'Adhesion Total Force':               ('adhesions', 'total_force_um2'),
     'Adhesion Aspect Ratio':              ('adhesions', 'aspect_ratio'),
     'Adhesion Mean Force':                ('adhesions', 'mean_force'),
     'Adhesion Max Force':                 ('adhesions', 'max_force'),
     'Adhesion Median Force':              ('adhesions', 'median_force'),
     'Adhesion Force Coverage':            ('adhesions', 'force_valid_frac'),
-    'Adhesion Dist to ECM':               ('adhesions', 'dist_to_ecm'),
-    'Adhesion Dist to Skeleton':          ('adhesions', 'dist_to_skeleton'),
-    'Adhesion Dist to Cell':              ('adhesions', 'dist_to_cell'),
+    'Adhesion Dist to ECM':               ('adhesions', 'dist_to_ecm_um'),
+    'Adhesion Dist to Skeleton':          ('adhesions', 'dist_to_skeleton_um'),
+    'Adhesion Dist to Cell':              ('adhesions', 'dist_to_cell_um'),
     'Adhesion ECM Overlap Fraction':      ('adhesions', 'ecm_overlap_frac'),
     'Adhesion Alignment Angle':           ('adhesions', 'alignment_angle'),
-    'Local Fiber Width':                  ('adhesions', 'fiber_width'),
+    'Local Fiber Width':                  ('adhesions', 'fiber_width_um'),
     'Branch Overlap Count':               ('adhesions', 'branch_overlap_count'),
-    'Local ECM Curvature':                ('adhesions', 'local_ecm_curvature'),
+    'Local ECM Curvature':                ('adhesions', 'local_ecm_curvature_per_um'),
     # Per-image ECM
-    'ECM Area':                           ('ecm', 'ecm_area'),
-    'Skeleton Length':                    ('ecm', 'skeleton_length'),
-    'Mean Fiber Width':                   ('ecm', 'mean_fiber_width'),
-    'Branch Density':                     ('ecm', 'branch_density'),
-    'Mean Branch Length':                 ('ecm', 'mean_branch_length'),
+    'ECM Area':                           ('ecm', 'ecm_area_um2'),
+    'Skeleton Length':                    ('ecm', 'skeleton_length_um'),
+    'Mean Fiber Width':                   ('ecm', 'mean_fiber_width_um'),
+    'Branch Density':                     ('ecm', 'branch_density_per_um2'),
+    'Mean Branch Length':                 ('ecm', 'mean_branch_length_um'),
     'Dead-End Branch Ratio':              ('ecm', 'dead_end_ratio'),
     'ECM Network Complexity':             ('ecm', 'sholl_auc'),
     'Peak Network Crossings':             ('ecm', 'sholl_peak'),
@@ -865,11 +938,12 @@ METRIC_PLOT_TYPE = {
 # physical scale regardless of camera/magnification.
 METRIC_META = {
     'Cell Area': {
-        'unit': 'px²',
+        'unit': 'µm²',
         'description': 'Per-cell. Total pixel area of the segmented cell body.',
     },
     'Cell ECM Coverage': {
         'unit': 'fraction',
+        'depends_on': 'ecm_mask',
         'description': 'Per-cell. Fraction of the cell footprint overlapping ECM (0–1). Higher = more cell sitting on matrix.',
     },
     'Cell Adhesion Count': {
@@ -877,15 +951,16 @@ METRIC_META = {
         'description': 'Per-cell. Number of focal adhesions found inside the cell.',
     },
     'Adhesion Density': {
-        'unit': 'adhesions/px²',
+        'unit': 'adhesions/µm²',
         'description': 'Per-cell. Number of adhesions divided by cell area. Normalizes adhesion count for cell size.',
     },
     'Force per Cell Area': {
-        'unit': 'pN/px²',
+        'unit': 'pN/µm²',
         'description': 'Per-cell. Total contractile force of all adhesions divided by cell area. Measures overall force engagement normalized by cell spread.',
     },
     'Adhesions on ECM (fraction)': {
         'unit': 'fraction',
+        'depends_on': 'ecm_mask',
         'description': 'Per-cell. Fraction of the cell\'s adhesions sitting directly on an ECM fiber.',
     },
     'Cell Mean Force': {
@@ -902,14 +977,17 @@ METRIC_META = {
     },
     'Mean Force On ECM': {
         'unit': 'pN',
+        'depends_on': 'ecm_mask',
         'description': 'Per-cell. Mean force of adhesions whose centroid is on or inside an ECM fiber. Compare with Mean Force Off ECM to assess ECM-dependent force transmission.',
     },
     'Mean Force Off ECM': {
         'unit': 'pN',
+        'depends_on': 'ecm_mask',
         'description': 'Per-cell. Mean force of adhesions whose centroid is outside ECM fibers. NaN if all adhesions are on ECM.',
     },
     'Force Direction vs ECM': {
         'unit': '',
+        'depends_on': 'ecm_mask',
         'description': 'Per-cell. Cosine of the angle between the force polarization direction and the nearest ECM fiber (+1 = toward ECM, −1 = away).',
     },
     'Adhesion Orientation Agreement': {
@@ -917,19 +995,20 @@ METRIC_META = {
         'description': 'Per-cell. How consistently all adhesions within the cell point in the same direction (0–1), weighted by force. 1 = all parallel.',
     },
     'Adhesion ECM Embedding': {
-        'unit': 'px',
+        'unit': 'µm',
+        'depends_on': 'ecm_mask',
         'description': 'Per-cell. Mean signed distance from each adhesion centroid to the ECM boundary. Negative = adhesions embedded inside ECM fibers; 0 = on the fiber edge; positive = outside ECM.',
     },
     "Ripley's L (Adhesion Clustering)": {
-        'unit': 'px',
+        'unit': 'µm',
         'description': "Per-cell. Ripley's L(r) averaged over radii 5–50 px. L > 0 = adhesions cluster more than random; L ≈ 0 = random; L < 0 = dispersed.",
     },
     'Adhesion Area': {
-        'unit': 'px²',
+        'unit': 'µm²',
         'description': 'Per-adhesion. Pixel area of the focal adhesion.',
     },
     'Adhesion Total Force': {
-        'unit': 'pN·px²',
+        'unit': 'pN·µm²',
         'description': 'Per-adhesion. Mean force × *measured* area — total mechanical load the adhesion transmits over the pixels where force could be measured. Unmeasurable pixels are excluded, not counted as zero force.',
     },
     'Adhesion Aspect Ratio': {
@@ -953,19 +1032,22 @@ METRIC_META = {
         'description': 'Per-adhesion QC. Fraction of the adhesion where force could be measured (acceptor above threshold, unsaturated, efficiency above the force-ceiling floor). Low values flag under-exposed images whose force numbers should not be trusted; force metrics are NaN below 0.5.',
     },
     'Adhesion Dist to ECM': {
-        'unit': 'px',
+        'unit': 'µm',
+        'depends_on': 'ecm_mask',
         'description': 'Per-adhesion. Mean signed distance from adhesion pixels to the ECM boundary. Negative = inside an ECM fiber; 0 = on the fiber edge; positive = outside ECM.',
     },
     'Adhesion Dist to Skeleton': {
-        'unit': 'px',
+        'unit': 'µm',
+        'depends_on': 'ecm_mask',
         'description': 'Per-adhesion. Mean distance from adhesion pixels to the ECM skeleton centerline. Always ≥ 0; 0 = sitting on the centerline.',
     },
     'Adhesion Dist to Cell': {
-        'unit': 'px',
+        'unit': 'µm',
         'description': 'Per-adhesion. Mean signed distance from adhesion pixels to the cell boundary. Negative = inside the cell body; 0 = on the cell edge; positive = outside.',
     },
     'Adhesion ECM Overlap Fraction': {
         'unit': 'fraction',
+        'depends_on': 'ecm_mask',
         'description': 'Per-adhesion. Fraction of adhesion pixels that lie on or inside an ECM fiber (signed dist ≤ 0). 0 = fully outside, 1 = fully embedded.',
     },
     'Adhesion Alignment Angle': {
@@ -973,47 +1055,58 @@ METRIC_META = {
         'description': 'Per-adhesion. Angle between the adhesion long axis and the local ECM fiber direction. 0° = perfectly aligned with fiber. Both axes computed in identical arctan2(row, col) convention.',
     },
     'Local Fiber Width': {
-        'unit': 'px (half-width)',
+        'unit': 'µm (half-width)',
+        'depends_on': 'ecm_mask',
         'description': 'Per-adhesion. Half-width of the nearest ECM fiber at the adhesion location, from the skeleton distance transform.',
     },
     'Branch Overlap Count': {
         'unit': 'count',
+        'depends_on': 'ecm_mask',
         'description': 'Per-adhesion. Number of distinct ECM skeleton branches the adhesion overlaps with.',
     },
     'Local ECM Curvature': {
-        'unit': '1/px',
+        'unit': '1/µm',
+        'depends_on': 'ecm_mask',
         'description': 'Per-adhesion. Geometric curvature of the nearest ECM fiber at the adhesion site, using arc-length-parameterized derivatives. Higher = more curved fiber.',
     },
     'ECM Area': {
-        'unit': 'px²',
+        'unit': 'µm²',
+        'depends_on': 'ecm_mask',
         'description': 'Per-image. Total pixel area of the ECM mask.',
     },
     'Skeleton Length': {
-        'unit': 'px',
+        'unit': 'µm',
+        'depends_on': 'ecm_mask',
         'description': 'Per-image. Total length of the ECM centerline skeleton.',
     },
     'Mean Fiber Width': {
-        'unit': 'px (half-width)',
+        'unit': 'µm (half-width)',
+        'depends_on': 'ecm_mask',
         'description': 'Per-image. Mean ECM fiber half-width along the skeleton.',
     },
     'Branch Density': {
-        'unit': 'branches/px²',
+        'unit': 'branches/µm²',
+        'depends_on': 'ecm_mask',
         'description': 'Per-image. Number of skeleton branches per pixel² of ECM area. Higher = more branched ECM network for the same amount of matrix.',
     },
     'Mean Branch Length': {
-        'unit': 'px',
+        'unit': 'µm',
+        'depends_on': 'ecm_mask',
         'description': 'Per-image. Mean length of individual ECM skeleton segments between junctions.',
     },
     'Dead-End Branch Ratio': {
         'unit': 'fraction',
+        'depends_on': 'ecm_mask',
         'description': 'Per-image. Fraction of skeleton branches with at least one free tip — junction-to-endpoint plus isolated endpoint-to-endpoint fibers. Higher = more loose fiber ends.',
     },
     'ECM Network Complexity': {
         'unit': 'crossings',
+        'depends_on': 'ecm_mask',
         'description': 'Per-image. Total ECM skeleton crossings summed across 7 Sholl shells (10–130 px at the reference pixel size, rescaled to this dataset\'s um/px), centered on up to 20 randomly sampled junction nodes. Higher = more complex, interconnected ECM.',
     },
     'Peak Network Crossings': {
         'unit': 'crossings',
+        'depends_on': 'ecm_mask',
         'description': 'Per-image. Maximum ECM skeleton crossings at any single Sholl radius.',
     },
 }

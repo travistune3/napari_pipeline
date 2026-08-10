@@ -26,8 +26,17 @@ dependencies = [
     "astropy",
 ]
 
+[project.optional-dependencies]
+test = ["pytest>=7"]
+
 [project.scripts]
 napari-pipeline = "napari_pipeline.cli:main"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# The suite is Qt-free and runs on synthetic arrays; it must stay fast enough
+# that there is no excuse for skipping it.
+addopts = "-q"
 
 [tool.setuptools.packages.find]
 where = ["."]

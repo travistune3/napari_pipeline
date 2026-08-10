@@ -31,10 +31,50 @@ def default_channel_map():
     }
 
 
+def warn_channel_collisions(channel_map):
+    """
+    Report channel assignments that make two classifier classes indistinguishable.
+
+    The pixel classifier trains one random forest per class on a *different*
+    source image: ECM from the ``ecm`` channel, adhesions from ``clover``. If
+    those name the same physical channel, both forests are fitted on identical
+    features and can be separated only by the painted labels — so the two masks
+    are free to disagree arbitrarily on any pixel nobody painted.
+
+    Sharing ``ecm`` with ``fret`` is a different and milder situation: it is the
+    deliberate ECM-proxy configuration of the CF dataset, flagged by
+    ``ecm_is_real=False`` and reported by the audit as O1, not a mistake to warn
+    about here.
+
+    Returns the list of warning strings (also printed), so callers can surface
+    them in a UI rather than only on stdout.
+    """
+    warnings_out = []
+    ecm = channel_map.get('ecm')
+    clover = channel_map.get('clover')
+    actinin = channel_map.get('actinin')
+
+    if ecm is not None and ecm == clover:
+        warnings_out.append(
+            f"channel map: 'ecm' and 'clover' are both channel {ecm}. The ECM "
+            f"and adhesion classifiers will see identical features and are "
+            f"separated by their labels alone — their masks are not "
+            f"independent measurements.")
+    if actinin is not None and actinin == clover:
+        warnings_out.append(
+            f"channel map: 'actinin' and 'clover' are both channel {actinin}. "
+            f"The cell and adhesion classifiers share an input channel.")
+
+    for msg in warnings_out:
+        print(f"[fret] WARNING: {msg}")
+    return warnings_out
+
+
 def channel_map_from_params(params):
     """Build a channel-map dict from a params dict, falling back to defaults."""
     result = default_channel_map()
     result.update(params.get('channels', {}))
+    warn_channel_collisions(result)
     return result
 
 

@@ -54,14 +54,25 @@ class AnalysisTab(QWidget):
 
     @staticmethod
     def _read_pixel_size(params_path):
-        """Best-effort read of pixel_size_um from a params.json; falls back to
-        the reference pixel size when the file is missing or unreadable."""
-        try:
-            with open(params_path) as f:
-                return float(json.load(f).get(
-                    'pixel_size_um', REFERENCE_PIXEL_SIZE_UM))
-        except (OSError, ValueError, json.JSONDecodeError):
-            return REFERENCE_PIXEL_SIZE_UM
+        """Pixel size for metrics computed off a batch output.
+
+        ``output/batch_params.json`` records the size that actually produced
+        those segmented stacks — including one read from the image metadata,
+        which params.json may not mention at all — so it wins when present.
+        params.json is the fallback, and the reference size the last resort.
+        """
+        params_path = Path(params_path)
+        batch_params = params_path.parent / 'output' / 'batch_params.json'
+        for candidate, key in ((batch_params, 'pixel_size_um'),
+                               (params_path, 'pixel_size_um')):
+            try:
+                with open(candidate) as f:
+                    value = json.load(f).get(key)
+                if value is not None:
+                    return float(value)
+            except (OSError, ValueError, json.JSONDecodeError):
+                continue
+        return REFERENCE_PIXEL_SIZE_UM
 
     def _build_ui(self):
         layout = QVBoxLayout(self)
@@ -154,6 +165,24 @@ class AnalysisTab(QWidget):
             "instead would rank by n, floating per-adhesion metrics above "
             "per-image ones regardless of effect.")
         rank_layout.addWidget(self.rank_btn)
+
+        from qtpy.QtWidgets import QCheckBox
+        self.include_ecm_cb = QCheckBox("Include ECM-mask-derived metrics")
+        self.include_ecm_cb.setChecked(True)
+        self.include_ecm_cb.setToolTip(
+            "20 of the 38 metrics are computed from the ECM mask. In this "
+            "dataset that mask covers a median 70% of the field and its "
+            "coverage differs between groups (Kruskal-Wallis p = 0.015), "
+            "while the skeleton metrics track coverage at |rho| up to 0.88 — "
+            "so a 'difference' in fibre width or branch density can be "
+            "produced by coverage alone.\n\n"
+            "Unchecking drops them from the ranking and from the "
+            "Benjamini-Hochberg family, which also makes the correction less "
+            "severe for the 18 metrics that do not depend on the mask. "
+            "Nothing is removed from the exported CSVs either way.")
+        self.include_ecm_cb.stateChanged.connect(
+            lambda _: self._on_rank_metrics() if self.rank_btn.isEnabled() else None)
+        rank_layout.addWidget(self.include_ecm_cb)
 
         from qtpy.QtWidgets import QTableWidget, QTableWidgetItem, QHeaderView
         self.rank_table = QTableWidget(0, 5)
@@ -332,8 +361,8 @@ class AnalysisTab(QWidget):
         Bin range is derived from the data so negative values are shown automatically.
         Scatter uses downsampled points (≤3000 per group) with rasterization.
         """
-        dist_cols   = ['dist_to_ecm',       'dist_to_skeleton', 'dist_to_cell']
-        dist_labels = ['ECM boundary (px)',  'ECM skeleton (px)', 'Cell boundary (px)']
+        dist_cols   = ['dist_to_ecm_um', 'dist_to_skeleton_um', 'dist_to_cell_um']
+        dist_labels = ['ECM boundary (µm)', 'ECM skeleton (µm)', 'Cell boundary (µm)']
 
         rng = np.random.default_rng(0)
         MAX_SCATTER = 3000
@@ -790,8 +819,14 @@ class AnalysisTab(QWidget):
             return
 
         level = self._current_level()
+        include_ecm = self.include_ecm_cb.isChecked()
+        n_excluded = 0
         results = []
         for metric_name in METRIC_REGISTRY:
+            if (not include_ecm and
+                    METRIC_META.get(metric_name, {}).get('depends_on') == 'ecm_mask'):
+                n_excluded += 1
+                continue
             series = self._series_at_level(metric_name, level)
             group_data = {name: np.asarray(series.get(name, []), dtype=float)
                           for name in group_names}
@@ -899,6 +934,20 @@ class AnalysisTab(QWidget):
         ns = results[0]['n']
         sizes = [ns.get(g, 0) for g in group_names]
         size_str = ' vs '.join(str(s) for s in sizes)
+
+        n_ecm_in = sum(1 for r in results
+                       if METRIC_META.get(r['name'], {}).get(
+                           'depends_on') == 'ecm_mask')
+        if n_ecm_in:
+            ecm_note = (f"  ⚠ {n_ecm_in} of these {len(results)} metrics come "
+                        f"from the ECM mask, whose coverage differs between "
+                        f"groups here; treat them as provisional.")
+        elif n_excluded:
+            ecm_note = (f"  {n_excluded} ECM-mask-derived metrics excluded, "
+                        f"which also relaxes the BH correction for the rest.")
+        else:
+            ecm_note = ''
+
         if len(group_names) == 2:
             floor = self._min_two_sided_p(sizes[0], sizes[1])
             self.rank_footer_label.setText(
@@ -906,12 +955,13 @@ class AnalysisTab(QWidget):
                 f"size|; p is Mann-Whitney (two-sided), BH-corrected across "
                 f"{len(results)} metrics. At this n the smallest achievable "
                 f"p is {floor:.3f} — nothing here can reach significance below "
-                f"that, so a null table means underpowered, not equivalent.")
+                f"that, so a null table means underpowered, not equivalent."
+                + ecm_note)
         else:
             self.rank_footer_label.setText(
                 f"Unit of analysis: {level} (n = {size_str}). Ranked by |ε²|; "
                 f"p is Kruskal-Wallis, BH-corrected across {len(results)} "
-                f"metrics.")
+                f"metrics." + ecm_note)
 
         self.viewer.status = (
             f"Ranked {len(results)} metrics by effect size at {level} level")
@@ -919,7 +969,16 @@ class AnalysisTab(QWidget):
     def _on_plot_batch(self):
         name = self.batch_metric_combo.currentText()
         from napari_pipeline.analysis import METRIC_META
-        desc = METRIC_META.get(name, {}).get('description', '')
+        meta = METRIC_META.get(name, {})
+        desc = meta.get('description', '')
+        if meta.get('depends_on') == 'ecm_mask':
+            desc += ('  ⚠ Derived from the ECM mask, which covers a median 70% '
+                     'of the field here. Skeleton-based metrics track that '
+                     'coverage at |rho| up to 0.88, and coverage differs '
+                     'between groups (p = 0.015) — so a difference here can be '
+                     'produced by coverage alone. Medial-axis topology is only '
+                     'meaningful for a structure that is thin relative to its '
+                     'gaps. See docs/AUDIT.md O1.')
         self.metric_desc_label.setText(desc)
         if name == 'Force vs Distance':
             self._plot_force_vs_distance()
@@ -943,7 +1002,7 @@ class AnalysisTab(QWidget):
         MAX_SCATTER = 3000
 
         all_areas = np.concatenate([
-            df['area'].dropna().values for df in adh_dfs
+            df['area_um2'].dropna().values for df in adh_dfs
             if df is not None and len(df) > 0
         ])
         max_area = float(np.percentile(all_areas, 99)) if len(all_areas) > 0 else 1.0
@@ -953,10 +1012,10 @@ class AnalysisTab(QWidget):
         for df, label, color in zip(adh_dfs, labels, colors):
             if df is None or len(df) == 0:
                 continue
-            valid = df[['area', 'mean_force']].dropna()
+            valid = df[['area_um2', 'mean_force']].dropna()
             if len(valid) == 0:
                 continue
-            areas  = valid['area'].values
+            areas  = valid['area_um2'].values
             forces = valid['mean_force'].values
 
             n = len(areas)
@@ -981,7 +1040,7 @@ class AnalysisTab(QWidget):
                             color=color, label=label,
                             linewidth=1.5, elinewidth=0.8, zorder=3)
 
-        ax.set_xlabel('Adhesion Area (px²)', fontsize=9)
+        ax.set_xlabel('Adhesion Area (µm²)', fontsize=9)
         ax.set_ylabel('Adhesion Mean Force (pN)', fontsize=9)
         ax.set_title('Force vs Adhesion Area', fontsize=10)
         ax.set_xlim(left=0, right=max_area)

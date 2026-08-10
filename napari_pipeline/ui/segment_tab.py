@@ -475,7 +475,7 @@ class SegmentTab(QWidget):
                                       collagen_suppress=collagen_suppress,
                                       channel_map=channel_map,
                                       z_sharpness_trim=z_sharpness_trim,
-                                      background_subtract_fret=bg_subtract,
+                                      background_subtract=bg_subtract,
                                       force_ceiling_pn=force_ceiling)
             col   = result['collagen'].astype(np.float32)
             actin = result['actinin'].astype(np.float32)

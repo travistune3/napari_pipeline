@@ -117,7 +117,7 @@ def _process_one(file_info, params):
         collagen_suppress=params.get('collagen_suppress', False),
         channel_map=ch_map,
         z_sharpness_trim=params.get('z_sharpness_trim', False),
-        background_subtract_fret=params.get('background_subtract', True),
+        background_subtract=params.get('background_subtract', True),
         force_ceiling_pn=params.get('force_ceiling_pn', 7.0),
     )
     collagen = projected['collagen']
@@ -155,6 +155,92 @@ DEFAULT_MOUSE_ID_PATTERNS = [
     r'_(\d{4})_\d{4}_',
     r'_decm_(\d+)_',
 ]
+
+
+def read_pixel_size_um(path):
+    """
+    Read the isotropic XY pixel size (um/px) out of a TIF's own metadata.
+
+    The acquisition software writes it, so it does not need to be typed into
+    params.json and cannot be wrong for a subset of files. Two tags are needed:
+    XResolution gives pixels-per-unit, and the ImageJ header names the unit —
+    the TIFF ResolutionUnit tag reads 1 ("no absolute unit") on these files, so
+    it cannot be trusted on its own.
+
+    Returns
+    -------
+    float or None
+        um/px, or None when the file carries no usable resolution metadata.
+    """
+    try:
+        with tifffile.TiffFile(str(path)) as tf:
+            ij = tf.imagej_metadata or {}
+            tag = tf.pages[0].tags.get('XResolution')
+            if tag is None:
+                return None
+            num, den = tag.value
+            if not num:
+                return None
+            size = den / num           # unit per pixel
+
+            # A resolution needs a unit to mean anything. Never guess one:
+            # tifffile writes XResolution=(1,1) when no resolution was set, so
+            # a bare "1.0" is the *absence* of a measurement, and treating it
+            # as 1 um/px would silently scale every area by ~21x on this data.
+            per_um = {
+                'micron': 1.0, 'microns': 1.0, 'um': 1.0, '\xb5m': 1.0,
+                'micrometer': 1.0, 'micrometre': 1.0,
+                'nm': 1e-3, 'nanometer': 1e-3, 'nanometre': 1e-3,
+                'mm': 1e3, 'millimeter': 1e3, 'millimetre': 1e3,
+                'cm': 1e4, 'centimeter': 1e4, 'centimetre': 1e4,
+                'inch': 25400.0, 'in': 25400.0,
+            }
+            unit = str(ij.get('unit', '')).strip().lower()
+            if unit in per_um:
+                return float(size) * per_um[unit]
+
+            # No ImageJ unit. Fall back to the TIFF ResolutionUnit tag, which
+            # is meaningful only for 2 (inch) and 3 (centimeter); 1 means
+            # "no absolute unit" and carries no scale information at all.
+            res_unit = tf.pages[0].tags.get('ResolutionUnit')
+            code = int(getattr(res_unit, 'value', 1) or 1)
+            if code == 2:
+                return float(size) * 25400.0
+            if code == 3:
+                return float(size) * 1e4
+            return None
+    except Exception:
+        return None
+
+
+def resolve_pixel_size_um(path, params, warn=True):
+    """
+    Decide the pixel size for one file: the image's own metadata is the
+    default, an explicit ``pixel_size_um`` in params.json overrides it.
+
+    An explicit setting always wins — silently overriding what a user typed
+    would be worse than the disagreement — but a mismatch above 1% is reported,
+    because it usually means params.json was copied from another project.
+    """
+    from_file = read_pixel_size_um(path)
+    explicit = params.get('pixel_size_um')
+
+    if explicit is None:
+        if from_file is None:
+            print(f"[batch] WARNING: {Path(path).name} has no pixel-size "
+                  f"metadata and params.json sets none — falling back to "
+                  f"{REFERENCE_PIXEL_SIZE_UM} um/px. All distances and areas "
+                  f"will be wrong if that is not the true value.")
+            return REFERENCE_PIXEL_SIZE_UM
+        return from_file
+
+    if warn and from_file is not None:
+        if abs(from_file - float(explicit)) / from_file > 0.01:
+            print(f"[batch] WARNING: {Path(path).name} metadata says "
+                  f"{from_file:.6f} um/px but params.json says {explicit} — "
+                  f"using params.json. Remove 'pixel_size_um' from params.json "
+                  f"to trust the image metadata instead.")
+    return float(explicit)
 
 
 def parse_mouse_id(name, patterns=None):
@@ -260,6 +346,10 @@ def process_single_file(filepath, params, lut_eff, lut_force, seg_model_path=Non
     """
     stack = tifffile.imread(str(filepath))  # (Z, 5, H, W)
 
+    # The image's own metadata is the authority on pixel size unless
+    # params.json overrides it; see resolve_pixel_size_um.
+    params = {**params, 'pixel_size_um': resolve_pixel_size_um(filepath, params)}
+
     fret_params = {
         'abt': params.get('abt', 0.0),
         'dbt': params.get('dbt', 0.0),
@@ -277,7 +367,7 @@ def process_single_file(filepath, params, lut_eff, lut_force, seg_model_path=Non
         collagen_suppress=params.get('collagen_suppress', False),
         channel_map=ch_map,
         z_sharpness_trim=params.get('z_sharpness_trim', False),
-        background_subtract_fret=params.get('background_subtract', True),
+        background_subtract=params.get('background_subtract', True),
         force_ceiling_pn=params.get('force_ceiling_pn', 7.0),
     )
     collagen = projected['collagen']
@@ -321,10 +411,19 @@ def _write_batch_params(output_dir, params, lut_path, file_list):
     Without this a stack of *_segmented.tiff files carries no trace of the
     force ceiling, pixel size, or classifier they were made with.
     """
+    # Record the size actually used, which for a project that does not set
+    # pixel_size_um comes from the image metadata rather than params.json.
+    resolved = REFERENCE_PIXEL_SIZE_UM
+    if file_list:
+        resolved = resolve_pixel_size_um(file_list[0]['path'], params,
+                                         warn=False)
+
     payload = {
         'timestamp':      time.strftime('%Y-%m-%dT%H:%M:%S'),
         'n_files':        len(file_list),
-        'pixel_size_um':  params.get('pixel_size_um', REFERENCE_PIXEL_SIZE_UM),
+        'pixel_size_um':  resolved,
+        'pixel_size_source': ('params.json' if params.get('pixel_size_um')
+                              else 'image metadata'),
         'force_ceiling_pn': params.get('force_ceiling_pn', 7.0),
         'lut_path':       str(lut_path) if lut_path else None,
         'params':         params,
