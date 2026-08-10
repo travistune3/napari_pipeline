@@ -59,7 +59,11 @@ def test_no_registry_metric_is_still_in_pixels():
 
 
 def test_every_registry_entry_has_metadata():
-    assert set(METRIC_REGISTRY) == set(METRIC_META)
+    """Live metrics need metadata; retired ones keep theirs so the reason
+    travels with any old CSV column someone looks up."""
+    from napari_pipeline.analysis import RETIRED_METRICS
+    assert set(METRIC_REGISTRY) | set(RETIRED_METRICS) == set(METRIC_META)
+    assert set(METRIC_REGISTRY).isdisjoint(RETIRED_METRICS)
 
 
 def test_registry_columns_exist_on_the_measured_frames(blank_7ch):
@@ -166,11 +170,21 @@ def test_channel_map_matches_the_documented_order():
 
 # -- O1: ECM-mask dependency is declared, not hidden -----------------------
 
-ECM_DEPENDENT_COUNT = 20
+ECM_DEPENDENT_COUNT = 21
+
+# The two dependency kinds are not interchangeable:
+#   'ecm_mask'    — derived from the binary mask, so limited by mask quality.
+#                   Gated by the UI's "Include ECM-mask-derived metrics" box.
+#   'ecm_channel' — derived from the ECM intensity image, so mask quality is
+#                   irrelevant. Still subject to whether that channel is really
+#                   matrix (O1 root cause #1), which is an acquisition question.
+# Only 'ecm_mask' is gated; widening the UI check to both would silently drop
+# the coverage-robust metrics that exist precisely to survive a bad mask.
+ECM_DEPENDS_VALUES = {'ecm_mask', 'ecm_channel'}
 
 
 def test_ecm_dependent_metrics_are_flagged():
-    """20 of 38 metrics come from a mask covering ~70% of the field.
+    """21 metrics come from a mask covering ~70% of the field.
 
     They are kept — they are still measurements — but the dependency must be
     declared so the UI can mark them and drop them from the BH family on
@@ -181,11 +195,27 @@ def test_ecm_dependent_metrics_are_flagged():
     assert len(flagged) == ECM_DEPENDENT_COUNT
 
 
-def test_every_ecm_table_metric_is_flagged():
-    """Nothing in the per-image ECM table can be independent of the ECM mask."""
+def test_every_ecm_table_metric_declares_a_dependency():
+    """Nothing in the per-image ECM table can be silently independent of ECM.
+
+    It may depend on the mask or on the channel, but it must say which — the
+    two carry different caveats and the UI gates only one of them.
+    """
     for name, (table, _) in METRIC_REGISTRY.items():
         if table == 'ecm':
-            assert METRIC_META[name].get('depends_on') == 'ecm_mask', name
+            assert METRIC_META[name].get('depends_on') in ECM_DEPENDS_VALUES, name
+
+
+def test_coverage_robust_metrics_are_not_mask_gated():
+    """The replacements for the skeleton metrics must survive the mask gate.
+
+    They were added because the skeleton metrics track ECM coverage at |rho| up
+    to 0.87 (docs/AUDIT.md O1). Flagging them 'ecm_mask' would drop them
+    alongside the very metrics they replace whenever a user unchecks the box.
+    """
+    for name in ('ECM Coherence', 'ECM Orientation Dispersion',
+                 'ECM Texture Contrast'):
+        assert METRIC_META[name].get('depends_on') == 'ecm_channel', name
 
 
 def test_force_metrics_are_not_flagged():
@@ -198,4 +228,235 @@ def test_force_metrics_are_not_flagged():
 def test_flag_value_is_the_one_the_ui_checks():
     """The UI compares against the literal 'ecm_mask'; typos must fail here."""
     values = {v['depends_on'] for v in METRIC_META.values() if 'depends_on' in v}
-    assert values == {'ecm_mask'}
+    assert values == ECM_DEPENDS_VALUES
+
+
+# -- O1: the coverage-robust ECM metrics actually are coverage-robust -------
+#
+# The skeleton metrics are near-deterministic functions of ECM coverage on the
+# real data (|rho| up to 0.87). The audit sized that by dilating a real mask:
+# an 11-point coverage change destroyed 96% of branches and inflated fibre
+# width 2.6x with the underlying structure unchanged. These tests reproduce
+# that mechanism synthetically and assert the replacements do not inherit it.
+
+from napari_pipeline.analysis import _ecm_texture_metrics
+
+
+def _striped_field(size=192, period=12, width=3, amplitude=200.0):
+    """Parallel horizontal fibres: an ideal oriented texture."""
+    img = np.zeros((size, size), dtype=np.float64)
+    mask = np.zeros((size, size), dtype=bool)
+    for r in range(0, size, period):
+        img[r:r + width, :] = amplitude
+        mask[r:r + width, :] = True
+    return img, mask
+
+
+def test_coherence_separates_oriented_from_isotropic():
+    """Coherence must be high for aligned fibres and low for isotropic noise."""
+    striped, mask = _striped_field()
+    rng = np.random.default_rng(0)
+    noise = rng.normal(100.0, 30.0, striped.shape)
+
+    aligned = _ecm_texture_metrics(striped, mask)
+    isotropic = _ecm_texture_metrics(noise, mask)
+
+    assert aligned['ecm_coherence'] > 0.8
+    assert isotropic['ecm_coherence'] < aligned['ecm_coherence'] / 2
+    # Orientation dispersion runs the other way: parallel fibres agree.
+    assert aligned['ecm_orient_dispersion'] < isotropic['ecm_orient_dispersion']
+
+
+def test_texture_metrics_are_invariant_to_brightness():
+    """A ratio of eigenvalues cannot depend on how bright the acquisition was.
+
+    Brightness varies between acquisitions, so any metric that moves with a
+    global scale factor is measuring exposure, not matrix.
+    """
+    striped, mask = _striped_field()
+    dim = _ecm_texture_metrics(striped, mask)
+    bright = _ecm_texture_metrics(striped * 7.5, mask)
+
+    assert bright['ecm_coherence'] == pytest.approx(dim['ecm_coherence'], rel=1e-6)
+    assert bright['ecm_orient_dispersion'] == pytest.approx(
+        dim['ecm_orient_dispersion'], rel=1e-6)
+    # GLCM is quantised to each image's own percentile range, so it too must
+    # be scale-free.
+    assert bright['ecm_glcm_contrast'] == pytest.approx(
+        dim['ecm_glcm_contrast'], rel=1e-6)
+
+
+def test_coverage_change_breaks_skeleton_metrics_but_not_coherence():
+    """The O1 mechanism, reproduced: dilation destroys medial-axis topology.
+
+    Dilating the mask leaves the intensity field — the actual structure —
+    untouched, so an architecture metric should barely move. Skeleton width is
+    measured off the mask and inflates. This is the whole reason the intensity
+    metrics exist.
+    """
+    from skimage.morphology import disk, skeletonize
+    from scipy import ndimage
+
+    striped, mask = _striped_field()
+    # scipy's binary_dilation, not skimage's — the skimage spelling is
+    # deprecated and the footprint semantics are changing under it.
+    fat = ndimage.binary_dilation(mask, disk(3))
+
+    assert fat.mean() > mask.mean() + 0.1, 'dilation must move coverage'
+
+    def _skeleton_fiber_width(m):
+        skel = skeletonize(m)
+        dist = ndimage.distance_transform_edt(m)
+        return float(dist[skel].mean()) if skel.any() else 0.0
+
+    thin_w = _skeleton_fiber_width(mask)
+    fat_w = _skeleton_fiber_width(fat)
+    assert fat_w > thin_w * 1.5, 'fibre width should inflate with dilation'
+
+    # Coherence reads the intensity field, which dilation did not touch.
+    thin = _ecm_texture_metrics(striped, mask)
+    fatm = _ecm_texture_metrics(striped, fat)
+    assert fatm['ecm_coherence'] == pytest.approx(thin['ecm_coherence'], rel=1e-9)
+
+
+def test_texture_metrics_survive_degenerate_input():
+    """A flat or empty field must yield NaN, never a fabricated number."""
+    flat = np.full((64, 64), 500.0)
+    full_mask = np.ones((64, 64), dtype=bool)
+
+    out = _ecm_texture_metrics(flat, full_mask)
+    assert np.isnan(out['ecm_glcm_contrast'])      # no dynamic range to quantise
+    assert np.isnan(out['ecm_orient_dispersion'])  # no gradient, no orientation
+    # A mask with no background has no gaps — that is 0, not NaN.
+    assert out['ecm_gap_count_norm'] == 0.0
+
+
+def test_gap_density_counts_holes_not_coverage():
+    """Gap density must respond to how the background is broken up."""
+    one_hole = np.ones((64, 64), dtype=bool)
+    one_hole[10:30, 10:30] = False
+
+    many_holes = np.ones((64, 64), dtype=bool)
+    for r in range(10, 50, 8):
+        for c in range(10, 50, 8):
+            many_holes[r:r + 3, c:c + 3] = False
+
+    img = np.zeros((64, 64))
+    a = _ecm_texture_metrics(img, one_hole)['ecm_gap_count_norm']
+    b = _ecm_texture_metrics(img, many_holes)['ecm_gap_count_norm']
+    assert b > a
+
+
+# -- Retirement contract: unlinked, not deleted ----------------------------
+
+from napari_pipeline.analysis import RETIRED_METRICS
+
+RETIRED_KINDS = {'degenerate', 'instrument', 'underpowered'}
+
+
+def test_retired_metrics_are_still_computed(blank_7ch):
+    """Retirement removes a metric from the ranking, never from the CSVs.
+
+    Deleting the column would break every previously written output and make
+    the retirement irreversible without re-running the whole batch.
+    """
+    img = _image_with_one_cell_and_adhesions(
+        blank_7ch, [(slice(20, 30), slice(20, 23)),
+                    (slice(35, 38), slice(35, 38))])
+    frames = {'adhesions': set(measure_adhesions(img, pixel_size_um=PIXEL_SIZE).columns),
+              'cells': set(measure_cells(img, pixel_size_um=PIXEL_SIZE).columns),
+              'ecm': set(measure_ecm(img, pixel_size_um=PIXEL_SIZE))}
+    missing = [(name, col) for name, (table, col, _, _) in RETIRED_METRICS.items()
+               if col not in frames[table]]
+    assert missing == [], f'retired metric stopped being computed: {missing}'
+
+
+def test_retired_metrics_are_out_of_the_ranking():
+    """They must not enter METRIC_REGISTRY, which drives ranking and the BH family."""
+    assert set(METRIC_REGISTRY).isdisjoint(RETIRED_METRICS)
+
+
+def test_every_retirement_states_a_kind_and_a_reason():
+    """A retirement without a stated reason is indistinguishable from a mistake."""
+    for name, (table, col, kind, why) in RETIRED_METRICS.items():
+        assert kind in RETIRED_KINDS, (name, kind)
+        assert len(why) > 60, f'{name}: reason too thin to act on'
+        assert table in ('cells', 'adhesions', 'ecm'), (name, table)
+
+
+def test_retired_metrics_are_marked_in_their_documentation():
+    """Anyone reading the description must see the warning first."""
+    for name in RETIRED_METRICS:
+        desc = METRIC_META[name]['description']
+        assert desc.startswith('⛔ RETIRED'), name
+        assert METRIC_META[name]['retired'] in RETIRED_KINDS
+
+
+# -- The coverage-robust replacements --------------------------------------
+
+def test_angle_deviation_is_relative_not_absolute(blank_7ch):
+    """Rotating the whole field must not change an adhesion-vs-matrix angle.
+
+    This is what Adhesion Alignment Angle could not offer: its reference came
+    from the skeleton, which moves with coverage. A relative angle against the
+    intensity field is invariant to how the sample was oriented on the stage.
+    """
+    img = blank_7ch.copy()
+    h, w = img.shape[:2]
+    # Horizontal matrix stripes + a horizontal (elongated) adhesion on them.
+    rows_ = np.arange(h)
+    img[..., CH['ecm_raw']] = (100.0 + 150.0 * (rows_[:, None] % 12 < 3)).astype(float)
+    img[..., CH['ecm_mask']] = 1.0
+    img[30:33, 15:45, CH['adhesion_labels']] = 1
+    img[30:33, 15:45, CH['force_intensity']] = 2.0
+    img[10:54, 10:54, CH['cell_labels']] = 1
+
+    straight = measure_adhesions(img, pixel_size_um=PIXEL_SIZE)
+    rot = measure_adhesions(np.rot90(img, k=1, axes=(0, 1)).copy(),
+                            pixel_size_um=PIXEL_SIZE)
+
+    a = straight['ecm_angle_deviation'].dropna()
+    b = rot['ecm_angle_deviation'].dropna()
+    assert len(a) and len(b)
+    assert a.iloc[0] == pytest.approx(b.iloc[0], abs=5.0)
+
+
+def test_angle_deviation_separates_along_from_across(blank_7ch):
+    """An adhesion lying along the fibres must read lower than one across them."""
+    def _one(adh_slice):
+        img = blank_7ch.copy()
+        h = img.shape[0]
+        rows_ = np.arange(h)
+        img[..., CH['ecm_raw']] = (100.0 + 150.0 * (rows_[:, None] % 12 < 3)).astype(float)
+        img[..., CH['ecm_mask']] = 1.0
+        img[adh_slice[0], adh_slice[1], CH['adhesion_labels']] = 1
+        img[adh_slice[0], adh_slice[1], CH['force_intensity']] = 2.0
+        img[5:59, 5:59, CH['cell_labels']] = 1
+        d = measure_adhesions(img, pixel_size_um=PIXEL_SIZE)['ecm_angle_deviation']
+        return d.dropna().iloc[0]
+
+    along = _one((slice(30, 33), slice(15, 45)))    # long axis horizontal
+    across = _one((slice(15, 45), slice(30, 33)))   # long axis vertical
+    assert along < across
+    assert across - along > 45.0
+
+
+def test_area_weighted_size_tracks_the_tail_not_the_median(blank_7ch):
+    """Adding one large adhesion must move it, where a median would not."""
+    small = [(slice(20 + 4 * i, 22 + 4 * i), slice(20, 22)) for i in range(6)]
+    img_a = _image_with_one_cell_and_adhesions(blank_7ch, small)
+    img_b = _image_with_one_cell_and_adhesions(
+        blank_7ch, small + [(slice(44, 50), slice(30, 40))])
+
+    a = measure_cells(img_a, pixel_size_um=PIXEL_SIZE)['adhesion_area_weighted_size'][0]
+    b = measure_cells(img_b, pixel_size_um=PIXEL_SIZE)['adhesion_area_weighted_size'][0]
+    assert b > a * 1.5
+
+
+def test_force_size_slope_needs_enough_adhesions(blank_7ch):
+    """Fewer than 5 measurable adhesions cannot support a fitted slope."""
+    few = _image_with_one_cell_and_adhesions(
+        blank_7ch, [(slice(20, 24), slice(20, 24)),
+                    (slice(30, 34), slice(30, 34))])
+    cells = measure_cells(few, pixel_size_um=PIXEL_SIZE)
+    assert np.isnan(cells['force_area_slope'][0])

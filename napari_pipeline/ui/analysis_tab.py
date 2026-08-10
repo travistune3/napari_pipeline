@@ -361,8 +361,14 @@ class AnalysisTab(QWidget):
         Bin range is derived from the data so negative values are shown automatically.
         Scatter uses downsampled points (≤3000 per group) with rasterization.
         """
+        # The skeleton panel is labelled as retired rather than dropped: the
+        # column is still computed, and seeing *why* it is untrustworthy next
+        # to the two panels that are fine is more use than a silent gap.
         dist_cols   = ['dist_to_ecm_um', 'dist_to_skeleton_um', 'dist_to_cell_um']
-        dist_labels = ['ECM boundary (µm)', 'ECM skeleton (µm)', 'Cell boundary (µm)']
+        dist_labels = ['ECM boundary (µm)',
+                       'ECM skeleton (µm) — ⛔ RETIRED, skeleton collapses at\n'
+                       'high ECM coverage; see docs/AUDIT.md O1',
+                       'Cell boundary (µm)']
 
         rng = np.random.default_rng(0)
         MAX_SCATTER = 3000
@@ -971,14 +977,13 @@ class AnalysisTab(QWidget):
         from napari_pipeline.analysis import METRIC_META
         meta = METRIC_META.get(name, {})
         desc = meta.get('description', '')
-        if meta.get('depends_on') == 'ecm_mask':
-            desc += ('  ⚠ Derived from the ECM mask, which covers a median 70% '
-                     'of the field here. Skeleton-based metrics track that '
-                     'coverage at |rho| up to 0.88, and coverage differs '
-                     'between groups (p = 0.015) — so a difference here can be '
-                     'produced by coverage alone. Medial-axis topology is only '
-                     'meaningful for a structure that is thin relative to its '
-                     'gaps. See docs/AUDIT.md O1.')
+        if meta.get('depends_on') == 'ecm_mask' and not meta.get('retired'):
+            desc += ('  ⚠ Derived from the ECM mask, which covers a median 64% '
+                     'of the field here. The skeleton-based metrics that track '
+                     'that coverage at |rho| up to 0.87 have been retired; the '
+                     'ones left are the least coupled, but a difference here '
+                     'can still be produced by coverage alone. See '
+                     'docs/AUDIT.md O1.')
         self.metric_desc_label.setText(desc)
         if name == 'Force vs Distance':
             self._plot_force_vs_distance()

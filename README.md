@@ -160,17 +160,28 @@ spurious third arm.
 
 - **Everything ECM-derived**, when the ECM channel is a proxy rather than a
   real matrix stain. If `ecm_is_real` is unchecked, the "matrix" mask is
-  largely whatever that channel actually contains — on the fibroblast dataset
-  it is mostly sensor signal, and the median ECM fraction is ~0.76 of the whole
-  field, which is not a credible segmentation. This affects the ECM metrics
-  plus `dist_to_ecm`, `on_ecm`, `ecm_overlap_frac`, and the on/off-ECM force
-  split. A genuine matrix stain is the only real fix.
-- **All distances and areas are in pixels, not µm.** Two datasets at different
-  pixel sizes are not comparable in raw pixel units. `output/batch_params.json`
-  records the `pixel_size_um` each run used so you can convert.
-- **The classifier does not transfer well across images** with very different
-  Z-depth, because features are computed on sum projections of absolute
-  intensity. Retrain, or at least check predictions, on new acquisitions.
+  largely whatever that channel actually contains. On the fibroblast dataset
+  the median ECM fraction is **0.64** of the whole field, against **0.29** on
+  the cardiomyocyte dataset where the ECM channel is genuine collagen — so the
+  proxy channel is over-calling. (It is *not* established that the mask is
+  simply sensor bleed-through: extracellular material fluorescing in that band
+  would look the same, and three spatial tests favour real structure. See
+  AUDIT O1.) A genuine matrix stain is the only real fix.
+- **15 metrics have been retired** because measurement showed they cannot
+  support a conclusion — some are near-constant on this data, some are invalid
+  instruments (skeleton-based fibre widths report ~7 µm for fibrils that are
+  0.1–1 µm). They are still computed and still written to the CSVs, but are
+  excluded from the ranking table and the multiple-testing family, and each
+  carries its reason. See AUDIT §12; the list is `analysis.RETIRED_METRICS`.
+- **Metrics are reported in µm, µm² and pN**; every pixel-valued column also
+  keeps a raw-pixel twin so old outputs stay readable. Pixel size is read from
+  the TIFF metadata, with `params.json` as an explicit override that warns on
+  disagreement, and `output/batch_params.json` records what each run used.
+- **Retrain when the acquisition changes.** Classifier features are computed
+  from the projected images. The projection is a *mean* over Z, so the
+  classifier is no longer sensitive to stack depth the way it was under the
+  old sum projection — but a change in exposure, channel layout, or cell type
+  still warrants retraining or at least checking predictions by eye.
 - **Retrain whenever the projection changes.** The classifier's features are
   computed from the projected images, so a change to projection, background
   subtraction, or bleed-through correction invalidates a trained model.

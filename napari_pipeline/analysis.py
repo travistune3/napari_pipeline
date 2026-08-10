@@ -64,6 +64,11 @@ _SHOLL_MAX_CENTERS = 20
 # elongated" cut; expose it as a parameter so it can be moved deliberately.
 DEFAULT_MIN_ASPECT_FOR_ALIGNMENT = 1.5
 
+# Fraction of an image's median gradient energy below which the local matrix
+# orientation is treated as undefined (ecm_angle_deviation -> NaN). Only meant
+# to exclude flat background; see the note where it is used.
+_ECM_ORIENT_ENERGY_FRAC = 0.1
+
 
 # -----------------------------------------------------------------------
 # Physical units
@@ -292,6 +297,22 @@ def measure_adhesions(image_7ch, max_dist_to_cell=15,
     skel_coords = np.column_stack(np.where(skel_bin)) if skel_bin.any() else None
     skel_tree = cKDTree(skel_coords) if skel_coords is not None else None
 
+    # Structure-tensor orientation of the matrix, used for the coverage-robust
+    # replacement of alignment_angle. The retired metric took its reference
+    # direction from the skeleton, which is the axis of a blob once coverage is
+    # high; this takes it from the intensity field, which does not collapse.
+    ecm_theta, ecm_energy = _ecm_orientation_field(ch['ecm_raw'])
+    # "Enough gradient to have an orientation at all". Scaled to a fraction of
+    # the image's own median gradient energy, so it adapts to exposure rather
+    # than hard-coding a count level that would mean different things in the
+    # two datasets. Deliberately a small fraction: the job is to exclude flat
+    # background where orientation is undefined, not to keep only the
+    # brightest structure. Gating at the median itself would discard half of
+    # every image by construction.
+    ecm_energy_gate = (_ECM_ORIENT_ENERGY_FRAC
+                       * float(np.median(ecm_energy[ecm_energy > 0]))
+                       if np.any(ecm_energy > 0) else np.inf)
+
     # Pre-build skan objects for branch overlap, curvature, and fiber-width
     branch_labeled = None
     branch_curvatures = {}
@@ -415,12 +436,29 @@ def measure_adhesions(image_7ch, max_dist_to_cell=15,
                         best_d = dists[min_idx]
                         local_ecm_curvature = float(branch_curvatures[bid][min_idx])
 
+        # Angular deviation between the adhesion's major axis and the local
+        # matrix orientation, 0-90 deg. 0 = adhesion lies along the matrix,
+        # 90 = across it. A *relative* angle, so it does not depend on how the
+        # field happened to be rotated at acquisition, and its reference comes
+        # from the intensity field rather than the collapsed skeleton.
+        ecm_angle_deviation = np.nan
+        if ar >= min_aspect_for_alignment:
+            cr = int(np.clip(region.centroid[0], 0, ecm_theta.shape[0] - 1))
+            cc = int(np.clip(region.centroid[1], 0, ecm_theta.shape[1] - 1))
+            if ecm_energy[cr, cc] >= ecm_energy_gate:
+                # region.orientation is measured from the row axis; convert to
+                # the same arctan2(row, col) convention as ecm_theta.
+                adh_theta = np.mod(np.pi / 2.0 - region.orientation, np.pi)
+                diff = abs(adh_theta - ecm_theta[cr, cc]) % np.pi
+                ecm_angle_deviation = float(np.degrees(min(diff, np.pi - diff)))
+
         rows.append({
             'adhesion_id':         region.label,
             'centroid_row':        float(region.centroid[0]),
             'centroid_col':        float(region.centroid[1]),
             'area':                region.area,
             'aspect_ratio':        float(ar),
+            'ecm_angle_deviation': ecm_angle_deviation,
             'mean_force':          mean_force,
             'max_force':           max_force,
             'median_force':        median_force,
@@ -610,6 +648,45 @@ def measure_cells(image_7ch, pixel_size_um=REFERENCE_PIXEL_SIZE_UM):
                     ecm_align_cos = float(
                         np.dot(pol_vec / pol_mag, ecm_vec / ecm_mag))
 
+        # Slope of per-sensor tension against adhesion area, pN per um2.
+        #
+        # Read this carefully: mean_force is an *intensive* quantity — the mean
+        # tension borne by each sensor molecule — not the adhesion's total
+        # load. The classical "focal adhesion force scales with area" result is
+        # about total force, and regressing total_force on area here would be
+        # near-tautological because total_force is defined as
+        # mean_force x measured area. So this slope asks a different and
+        # non-trivial question: are individual vinculin molecules loaded more
+        # heavily in larger adhesions, or does a bigger adhesion simply share
+        # the same per-molecule tension across more of them?
+        #
+        # It is normalised in the way that matters here: insensitive to how
+        # many adhesions the cell made and to how far it spread, both of which
+        # vary between fields for reasons unrelated to the matrix.
+        # Needs enough adhesions to fit, and some spread in area, or the slope
+        # is determined by a single point.
+        force_area_slope = np.nan
+        if len(measured) >= 5:
+            areas_um2 = np.array([r.area for r, _ in measured],
+                                 dtype=float) * pixel_size_um ** 2
+            forces_arr = np.array([f for _, f in measured], dtype=float)
+            if areas_um2.std() > 0:
+                force_area_slope = float(
+                    np.polyfit(areas_um2, forces_arr, 1)[0])
+
+        # Area-weighted mean adhesion size (sum(a^2)/sum(a)), in um2.
+        # Deliberately threshold-free: adhesion maturation is a shift of the
+        # size distribution's tail, and a plain median throws that away while
+        # any "large adhesion" cutoff would be arbitrary. This weights each
+        # adhesion by its own area, so it moves when the tail moves.
+        adhesion_area_weighted_size = np.nan
+        if n_adh > 0:
+            a_um2 = np.array([r.area for r in cell_adhesions],
+                             dtype=float) * pixel_size_um ** 2
+            if a_um2.sum() > 0:
+                adhesion_area_weighted_size = float(
+                    (a_um2 ** 2).sum() / a_um2.sum())
+
         # Orientation coherence (nematic order R), force-weighted
         orientation_coherence = np.nan
         if len(measured) >= 3:
@@ -685,6 +762,9 @@ def measure_cells(image_7ch, pixel_size_um=REFERENCE_PIXEL_SIZE_UM):
             'ecm_alignment_cosine':  ecm_align_cos,
             'orientation_coherence': orientation_coherence,
             'ripleys_l':             ripleys_l,
+            # Coverage-robust additions — see METRIC_META for what each is for.
+            'force_area_slope':      force_area_slope,
+            'adhesion_area_weighted_size': adhesion_area_weighted_size,
         })
 
     return _add_physical_units(
@@ -698,6 +778,174 @@ def measure_cells(image_7ch, pixel_size_um=REFERENCE_PIXEL_SIZE_UM):
 # ECM topology metrics (per image)
 # -----------------------------------------------------------------------
 
+def _structure_tensor(img, sigma=2.0, rho_sigma=6.0):
+    """
+    Components of the 2-D structure tensor, Gaussian-smoothed.
+
+    The structure tensor is the local covariance of image gradients. Its
+    eigen-decomposition gives the dominant orientation of the intensity field
+    and how strongly that orientation is expressed, without thresholding or
+    skeletonising anything — which is why it survives a near-confluent mask
+    where medial-axis methods collapse (docs/AUDIT.md O1).
+
+    Parameters
+    ----------
+    img : ndarray (H, W)
+    sigma : float
+        Pre-smoothing before the gradient; sets the finest structure resolved.
+    rho_sigma : float
+        Integration scale; the neighbourhood over which orientation is pooled.
+
+    Returns
+    -------
+    (Jxx, Jyy, Jxy) : tuple of ndarray
+    """
+    a = np.asarray(img, dtype=np.float64)
+    gy, gx = np.gradient(ndimage.gaussian_filter(a, sigma))
+    return (ndimage.gaussian_filter(gx * gx, rho_sigma),
+            ndimage.gaussian_filter(gy * gy, rho_sigma),
+            ndimage.gaussian_filter(gx * gy, rho_sigma))
+
+
+def _ecm_orientation_field(ecm_raw, sigma=2.0, rho_sigma=6.0):
+    """
+    Per-pixel ECM fibre orientation and the confidence in it.
+
+    This replaces the skeleton as the reference direction for "which way is the
+    matrix running here". The skeleton answer is unusable on this data: for a
+    mask covering a median 64% of the field, neighbouring fibres merge and
+    their two centrelines become one, so the local skeleton direction is the
+    axis of a blob rather than of a fibre.
+
+    Returns
+    -------
+    theta : ndarray (H, W)
+        Orientation of the dominant local structure, radians, modulo pi.
+        Measured with the same arctan2(row, col) convention used for adhesion
+        orientation, so the two can be differenced directly.
+    energy : ndarray (H, W)
+        Gradient energy (trace of the tensor). Orientation is meaningless where
+        this is ~0, so callers must gate on it rather than averaging blindly.
+    """
+    Jxx, Jyy, Jxy = _structure_tensor(ecm_raw, sigma, rho_sigma)
+    # Eigenvector of the *smallest* eigenvalue points along the structure
+    # (gradients are perpendicular to an edge), which is the fibre direction.
+    theta = 0.5 * np.arctan2(2.0 * Jxy, Jxx - Jyy) + np.pi / 2.0
+    return np.mod(theta, np.pi), Jxx + Jyy
+
+
+def _ecm_texture_metrics(ecm_raw, ecm_mask, sigma=2.0, rho_sigma=6.0,
+                         glcm_levels=32, glcm_distance=5):
+    """
+    Coverage-robust ECM architecture metrics.
+
+    The skeleton metrics in ``measure_ecm`` are near-deterministic functions of
+    how much of the field is called matrix — measured on this data at Spearman
+    |rho| up to 0.87 against coverage — because skeletonisation returns the
+    medial axis, and for a near-confluent mask neighbouring fibres merge into
+    blobs whose centrelines collapse into one. They therefore report coverage,
+    not architecture. See docs/AUDIT.md O1.
+
+    These four are computed from the ECM *intensity* image rather than the
+    binary mask (except the gap metric, which uses the mask's complement), and
+    screened on the 78 CF images for two properties fixed in advance: low
+    coupling to coverage, and between-mouse reliability at least as good as the
+    metrics they replace. Measured |rho| against coverage:
+
+        ecm_gap_count_norm      0.193   (skeleton incumbents: 0.79 - 0.87)
+        ecm_coherence           0.250
+        ecm_glcm_contrast       0.265
+        ecm_orient_dispersion   0.285
+
+    Candidates that failed the screen and are deliberately absent: gap size CV
+    (rho = -0.808, as coverage-bound as the incumbents), FFT anisotropy and GLCM
+    homogeneity (between-mouse reliability 0.25 and 0.23, too noisy to carry a
+    per-mouse comparison).
+
+    None of these reach rho = 0, and they should not be expected to: if coverage
+    genuinely differs because the matrix genuinely differs, an architecture
+    metric *ought* to move with it. What has been removed is the mechanical
+    coupling, not the biology.
+
+    Parameters
+    ----------
+    ecm_raw : ndarray (H, W)
+        Projected ECM/collagen intensity — channel 0, not the mask.
+    ecm_mask : ndarray (H, W) of bool
+        Binary ECM mask, used only for the gap metric.
+
+    Returns
+    -------
+    dict
+        ecm_coherence, ecm_orient_dispersion, ecm_glcm_contrast,
+        ecm_gap_count_norm.  NaN where the image carries no usable signal.
+    """
+    from skimage.feature import graycomatrix, graycoprops
+
+    nan_out = {'ecm_coherence': np.nan, 'ecm_orient_dispersion': np.nan,
+               'ecm_glcm_contrast': np.nan, 'ecm_gap_count_norm': np.nan}
+    img = np.asarray(ecm_raw, dtype=np.float64)
+    if img.size == 0 or not np.isfinite(img).any():
+        return dict(nan_out)
+    out = {}
+
+    # --- Structure tensor: coherence and orientation dispersion -------------
+    # Coherence is (l1-l2)/(l1+l2) of the local gradient covariance: 0 for an
+    # isotropic neighbourhood, 1 for a perfectly oriented one. It is a ratio of
+    # eigenvalues, so it is invariant to intensity scaling and — unlike a
+    # medial axis — does not care what fraction of the frame is occupied.
+    Jxx, Jyy, Jxy = _structure_tensor(img, sigma, rho_sigma)
+
+    tmp = np.sqrt((Jxx - Jyy) ** 2 + 4.0 * Jxy ** 2)
+    trace = Jxx + Jyy                      # == l1 + l2
+    coh = np.where(trace > 0, tmp / np.maximum(trace, 1e-12), 0.0)
+
+    # Weight by gradient energy: orientation is undefined in flat regions, and
+    # averaging it there would pull every image toward the same value.
+    w = trace
+    wsum = float(w.sum())
+    if wsum <= 0:
+        out.update(ecm_coherence=np.nan, ecm_orient_dispersion=np.nan)
+    else:
+        theta = 0.5 * np.arctan2(2.0 * Jxy, Jxx - Jyy)
+        # Orientation is modulo pi, so circular statistics run on 2*theta.
+        C = float((w * np.cos(2.0 * theta)).sum()) / wsum
+        S = float((w * np.sin(2.0 * theta)).sum()) / wsum
+        out['ecm_coherence'] = float((w * coh).sum() / wsum)
+        out['ecm_orient_dispersion'] = float(1.0 - np.hypot(C, S))
+
+    # --- GLCM contrast ------------------------------------------------------
+    # Quantised to each image's own 1-99 percentile range, so absolute
+    # brightness (which differs between acquisitions) drops out and only the
+    # spatial arrangement of intensities is compared.
+    finite = img[np.isfinite(img)]
+    lo, hi = (np.percentile(finite, [1, 99]) if finite.size else (0.0, 0.0))
+    if hi <= lo:
+        out['ecm_glcm_contrast'] = np.nan
+    else:
+        q = np.clip((np.nan_to_num(img, nan=lo) - lo) / (hi - lo), 0.0, 1.0)
+        q = (q * (glcm_levels - 1)).astype(np.uint8)
+        g = graycomatrix(q, distances=[int(glcm_distance)],
+                         angles=[0.0, np.pi / 4, np.pi / 2, 3 * np.pi / 4],
+                         levels=glcm_levels, symmetric=True, normed=True)
+        out['ecm_glcm_contrast'] = float(graycoprops(g, 'contrast').mean())
+
+    # --- Gap structure ------------------------------------------------------
+    # For a near-confluent mask the informative structure is the holes, not the
+    # medial axis of the occupied part. Normalising the count by background
+    # area keeps this from simply restating coverage.
+    mask = np.asarray(ecm_mask, dtype=bool)
+    bg = ~mask
+    bg_area = int(bg.sum())
+    if bg_area == 0:
+        out['ecm_gap_count_norm'] = 0.0
+    else:
+        _, n_gaps = ndimage.label(bg)
+        out['ecm_gap_count_norm'] = float(n_gaps / bg_area * 1e4)
+
+    return out
+
+
 def measure_ecm(image_7ch, pixel_size_um=REFERENCE_PIXEL_SIZE_UM):
     """
     Compute ECM-level metrics from a single 7-channel image.
@@ -705,7 +953,14 @@ def measure_ecm(image_7ch, pixel_size_um=REFERENCE_PIXEL_SIZE_UM):
     Returns a dict with:
         ecm_area, skeleton_length, mean_fiber_width, branch_points,
         n_branches, branch_density, mean_branch_length,
-        dead_end_ratio, sholl_auc, sholl_peak
+        dead_end_ratio, sholl_auc, sholl_peak,
+        ecm_coherence, ecm_orient_dispersion, ecm_glcm_contrast,
+        ecm_gap_count_norm
+
+    The first group is skeleton-derived and tracks ECM coverage rather than
+    architecture on this data; the second is the coverage-robust replacement
+    set (see ``_ecm_texture_metrics``). Both are returned so nothing silently
+    changes meaning.
 
     skan-dependent keys are NaN when skan is not installed.
 
@@ -818,6 +1073,9 @@ def measure_ecm(image_7ch, pixel_size_um=REFERENCE_PIXEL_SIZE_UM):
         'sholl_auc':         sholl_auc,
         'sholl_peak':        sholl_peak,
     }
+    # Coverage-robust replacements for the skeleton block above. Computed from
+    # the ECM intensity channel, so they survive a near-confluent mask.
+    out.update(_ecm_texture_metrics(ch['ecm_raw'], ecm_mask))
     # Physical-unit twins — see _add_physical_units. This function returns a
     # dict rather than a frame, so the same conversions are applied by hand.
     s = float(pixel_size_um)
@@ -826,6 +1084,10 @@ def measure_ecm(image_7ch, pixel_size_um=REFERENCE_PIXEL_SIZE_UM):
     out['mean_fiber_width_um']    = out['mean_fiber_width'] * s
     out['mean_branch_length_um']  = out['mean_branch_length'] * s
     out['branch_density_per_um2'] = out['branch_density'] / s ** 2
+    # ecm_gap_count_norm is gaps per 1e4 px² of background; the twin is gaps
+    # per µm² of background. The other three texture metrics are ratios and
+    # already dimensionless, so they need no conversion.
+    out['ecm_gap_density_per_um2'] = out['ecm_gap_count_norm'] / 1e4 / s ** 2
     return out
 
 
@@ -840,14 +1102,14 @@ METRIC_REGISTRY = {
     'Cell Adhesion Count':                ('cells', 'n_adhesions'),
     'Adhesion Density':                   ('cells', 'adhesion_density_per_um2'),
     'Force per Cell Area':                ('cells', 'force_per_cell_area_per_um2'),
-    'Adhesions on ECM (fraction)':        ('cells', 'adhesions_on_ecm_frac'),
     'Cell Mean Force':                    ('cells', 'mean_force'),
     'Within-Cell Force Heterogeneity':    ('cells', 'force_std'),
     'Cell Force Polarization':            ('cells', 'force_polarization'),
     'Mean Force On ECM':                  ('cells', 'mean_force_on_ecm'),
-    'Mean Force Off ECM':                 ('cells', 'mean_force_off_ecm'),
     'Force Direction vs ECM':             ('cells', 'ecm_alignment_cosine'),
     'Adhesion Orientation Agreement':     ('cells', 'orientation_coherence'),
+    'Adhesion Force–Size Slope':          ('cells', 'force_area_slope'),
+    'Adhesion Size (area-weighted)':      ('cells', 'adhesion_area_weighted_size'),
     'Adhesion ECM Embedding':             ('cells', 'mean_adhesion_ecm_gap_um'),
     "Ripley's L (Adhesion Clustering)":   ('cells', 'ripleys_l_um'),
     # Per-adhesion
@@ -859,22 +1121,90 @@ METRIC_REGISTRY = {
     'Adhesion Median Force':              ('adhesions', 'median_force'),
     'Adhesion Force Coverage':            ('adhesions', 'force_valid_frac'),
     'Adhesion Dist to ECM':               ('adhesions', 'dist_to_ecm_um'),
-    'Adhesion Dist to Skeleton':          ('adhesions', 'dist_to_skeleton_um'),
     'Adhesion Dist to Cell':              ('adhesions', 'dist_to_cell_um'),
-    'Adhesion ECM Overlap Fraction':      ('adhesions', 'ecm_overlap_frac'),
-    'Adhesion Alignment Angle':           ('adhesions', 'alignment_angle'),
-    'Local Fiber Width':                  ('adhesions', 'fiber_width_um'),
-    'Branch Overlap Count':               ('adhesions', 'branch_overlap_count'),
-    'Local ECM Curvature':                ('adhesions', 'local_ecm_curvature_per_um'),
+    'Adhesion–Matrix Angle Deviation':    ('adhesions', 'ecm_angle_deviation'),
     # Per-image ECM
     'ECM Area':                           ('ecm', 'ecm_area_um2'),
-    'Skeleton Length':                    ('ecm', 'skeleton_length_um'),
-    'Mean Fiber Width':                   ('ecm', 'mean_fiber_width_um'),
-    'Branch Density':                     ('ecm', 'branch_density_per_um2'),
-    'Mean Branch Length':                 ('ecm', 'mean_branch_length_um'),
-    'Dead-End Branch Ratio':              ('ecm', 'dead_end_ratio'),
-    'ECM Network Complexity':             ('ecm', 'sholl_auc'),
-    'Peak Network Crossings':             ('ecm', 'sholl_peak'),
+    # Per-image ECM — coverage-robust architecture (see _ecm_texture_metrics)
+    'ECM Coherence':                      ('ecm', 'ecm_coherence'),
+    'ECM Orientation Dispersion':         ('ecm', 'ecm_orient_dispersion'),
+    'ECM Texture Contrast':               ('ecm', 'ecm_glcm_contrast'),
+    'ECM Gap Density':                    ('ecm', 'ecm_gap_density_per_um2'),
+}
+
+# Metrics that are still COMPUTED and still written to the CSVs, but are no
+# longer offered for ranking, plotting or the BH family, because measurement
+# showed they cannot support a conclusion on this data. Nothing is deleted:
+# every column survives in cells.csv / adhesions.csv / ecm.csv, so old outputs
+# stay readable and anyone who wants to re-examine one can.
+#
+# Three distinct reasons, which are not interchangeable:
+#   'degenerate'  — the value is near-constant, so it carries no information
+#   'instrument'  — the measurement is invalid on this data, whatever its value
+#   'underpowered'— real and valid, but no between-mouse signal at this n
+#
+# Numbers below are from output_v15 (78 CF images, 13 mice), measured
+# 2026-08-10. 'reliability' is the between-mouse share of image-level variance;
+# 'rho' is Spearman against ECM coverage.
+RETIRED_METRICS = {
+    # --- degenerate: the number barely varies -----------------------------
+    'Adhesion ECM Overlap Fraction': ('adhesions', 'ecm_overlap_frac', 'degenerate',
+        '86.5% of adhesions report exactly 1.0 and the between-mouse CV is 0.000. '
+        'With the ECM mask covering a median 64% of the field, essentially every '
+        'adhesion is inside "ECM", so this asks a question with only one answer. '
+        'It measures the O1 over-call, not adhesion placement.'),
+    'Branch Overlap Count': ('adhesions', 'branch_overlap_count', 'degenerate',
+        '75.4% of adhesions report exactly 0 and the 95th percentile is 1. '
+        'Near-constant, and built on the same collapsed skeleton as Mean Fiber Width.'),
+    'Local ECM Curvature': ('adhesions', 'local_ecm_curvature_per_um', 'degenerate',
+        'Median is exactly 0 and 48% of adhesions are NaN. Curvature of a medial '
+        'axis is undefined once neighbouring fibres merge into blobs, which is the '
+        'normal state of this mask.'),
+    'Adhesions on ECM (fraction)': ('cells', 'adhesions_on_ecm_frac', 'degenerate',
+        'Median 0.93 with a third of cells pinned at exactly 1.0 — ceiling-saturated '
+        'for the same reason as Adhesion ECM Overlap Fraction.'),
+    'Mean Force Off ECM': ('cells', 'mean_force_off_ecm', 'degenerate',
+        '88% NaN: only 12% of cells have any adhesion off ECM, because the mask '
+        'covers most of the field. The off-ECM population is too small to compare '
+        'against the on-ECM one, which is the only reason this metric exists.'),
+    # --- instrument: invalid measurement, whatever the number --------------
+    'Mean Fiber Width': ('ecm', 'mean_fiber_width_um', 'instrument',
+        'Reports a median 7.0 µm fibre width for collagen fibrils that are '
+        '0.1–1 µm — a physically impossible value, produced consistently. '
+        'Skeletonisation returns the medial axis, so once fibres merge this '
+        'measures blob half-width. Tracks coverage at rho = +0.79.'),
+    'Local Fiber Width': ('adhesions', 'fiber_width_um', 'instrument',
+        'Per-adhesion version of Mean Fiber Width, median 7.8 µm, 47% NaN, '
+        'rho = +0.43 against coverage. Same defect.'),
+    'Branch Density': ('ecm', 'branch_density_per_um2', 'instrument',
+        'rho = -0.87 against ECM coverage. The audit\'s dilation test destroyed '
+        '96% of branches with the underlying structure unchanged, so this is a '
+        'measurement of coverage wearing an architecture label.'),
+    'Mean Branch Length': ('ecm', 'mean_branch_length_um', 'instrument',
+        'rho = +0.87 against coverage; same dilation result as Branch Density.'),
+    'Skeleton Length': ('ecm', 'skeleton_length_um', 'instrument',
+        'Dilating a real mask by 12 px cut skeleton length from 15,760 to 5,538 px '
+        'with identical underlying structure. Everything derived from the skeleton '
+        'inherits this.'),
+    'Dead-End Branch Ratio': ('ecm', 'dead_end_ratio', 'instrument',
+        'Skeleton-derived, and separately the least reliable metric in the ECM '
+        'table (0.178) — almost all variance is within-mouse.'),
+    'ECM Network Complexity': ('ecm', 'sholl_auc', 'instrument',
+        'Sholl analysis measures how a branching arbor radiates from a soma. A '
+        'confluent matrix has no soma; centres are sampled skeleton junctions, so '
+        '"crossings at radius r" reduces to skeleton density. rho = -0.46 against '
+        'coverage. Wrong instrument for this structure, not a tuning problem.'),
+    'Peak Network Crossings': ('ecm', 'sholl_peak', 'instrument',
+        'Same as ECM Network Complexity; rho = -0.32 against coverage.'),
+    'Adhesion Alignment Angle': ('adhesions', 'alignment_angle', 'instrument',
+        'Takes its reference direction from the local skeleton, which is the axis '
+        'of a blob rather than of a fibre once coverage is high. 75% NaN and '
+        'reliability 0.028 — the lowest of any metric measured. Replaced by '
+        'Adhesion–Matrix Angle Deviation, which asks the same question against the '
+        'intensity field instead.'),
+    'Adhesion Dist to Skeleton': ('adhesions', 'dist_to_skeleton_um', 'instrument',
+        'Distance to a structure that moves whenever coverage moves. '
+        'Reliability 0.120.'),
 }
 
 # Optimal plot type for each metric — used by the analysis tab to auto-select
@@ -927,6 +1257,14 @@ METRIC_PLOT_TYPE = {
     'Dead-End Branch Ratio':           'strip_box',
     'ECM Network Complexity':          'strip_box',
     'Peak Network Crossings':          'strip_box',
+    'ECM Coherence':                   'strip_box',
+    'ECM Orientation Dispersion':      'strip_box',
+    'ECM Texture Contrast':            'strip_box',
+    'ECM Gap Density':                 'strip_box',
+    # Coverage-robust additions
+    'Adhesion–Matrix Angle Deviation': 'angle_hist',
+    'Adhesion Force–Size Slope':       'strip_box',
+    'Adhesion Size (area-weighted)':   'strip_box',
 }
 
 # Per-metric unit and description.
@@ -1109,4 +1447,56 @@ METRIC_META = {
         'depends_on': 'ecm_mask',
         'description': 'Per-image. Maximum ECM skeleton crossings at any single Sholl radius.',
     },
+    # Coverage-robust ECM architecture. These read the ECM *intensity* channel
+    # rather than the binary mask, so they are not gated by the ECM-mask
+    # checkbox — mask quality is not what limits them. They remain subject to
+    # O1 root cause #1 (whether that channel is really matrix), which is a
+    # question about the acquisition, not the segmentation.
+    'ECM Coherence': {
+        'unit': '',
+        'depends_on': 'ecm_channel',
+        'description': 'Per-image. Structure-tensor coherence of the ECM intensity field (0–1). 0 = isotropic texture, 1 = strongly oriented fibres. A ratio of local eigenvalues, so it is invariant to brightness and to how much of the frame is occupied — unlike the skeleton metrics, which track coverage at |rho| up to 0.87.',
+    },
+    'ECM Orientation Dispersion': {
+        'unit': '',
+        'depends_on': 'ecm_channel',
+        'description': 'Per-image. Circular dispersion of local ECM fibre orientation, gradient-energy weighted (0–1). 0 = every fibre parallel, 1 = orientations uniformly spread. Measures alignment without needing a skeleton.',
+    },
+    'ECM Texture Contrast': {
+        'unit': '',
+        'depends_on': 'ecm_channel',
+        'description': 'Per-image. GLCM contrast of the ECM intensity, quantised to each image\'s own 1–99 percentile range so absolute brightness drops out. Higher = coarser, more sharply delineated matrix texture.',
+    },
+    'ECM Gap Density': {
+        'unit': 'gaps/µm²',
+        'depends_on': 'ecm_mask',
+        'description': 'Per-image. Number of connected holes in the ECM mask, normalised by background area. For a near-confluent matrix the gaps carry the structure that the medial axis destroys. Mask-derived, so it is gated with the other ECM-mask metrics — but it is the least coverage-coupled of them (|rho| = 0.19 against 0.79–0.87).',
+    },
+    'Adhesion–Matrix Angle Deviation': {
+        'unit': 'degrees',
+        'depends_on': 'ecm_channel',
+        'description': 'Per-adhesion. Angle between the adhesion\'s major axis and the local matrix orientation from the structure tensor (0° = adhesion lies along the matrix, 90° = across it). A relative angle, so acquisition rotation cancels, and its reference direction comes from the intensity field rather than the skeleton. Replaces Adhesion Alignment Angle. Reported only for adhesions elongated enough to have a major axis (aspect ratio ≥ 1.5) and sitting where the matrix has enough gradient to define an orientation.',
+    },
+    'Adhesion Force–Size Slope': {
+        'unit': 'pN/µm²',
+        'description': 'Per-cell. Slope of adhesion mean force against adhesion area. Mean force is per-sensor tension (intensive), not the adhesion\'s total load, so this asks whether individual vinculin molecules are loaded more heavily in larger adhesions — not the classical total-force-scales-with-area result, which would be tautological here since total_force is defined as mean force × measured area. Insensitive to adhesion count and cell spreading, both of which vary between fields for non-matrix reasons. NaN for cells with fewer than 5 measurable adhesions (34% of cells). Reliability is low (0.145) on this dataset — underpowered at n = 3 v 4, kept because it is valid, not because it is currently decisive.',
+    },
+    'Adhesion Size (area-weighted)': {
+        'unit': 'µm²',
+        'description': 'Per-cell. Area-weighted mean adhesion size, Σa²/Σa. Adhesion maturation shows up as a shift in the tail of the size distribution, which a plain median discards; weighting each adhesion by its own area makes this move with the tail without needing an arbitrary "large adhesion" cutoff.',
+    },
 }
+
+# Documentation for the retired metrics. Kept in METRIC_META so anything that
+# looks up a column found in an old CSV still gets an explanation rather than a
+# KeyError — and so the reason travels with the number.
+for _name, (_tbl, _col, _kind, _why) in RETIRED_METRICS.items():
+    METRIC_META.setdefault(_name, {'unit': '', 'description': ''})
+    METRIC_META[_name]['retired'] = _kind
+    METRIC_META[_name]['retired_reason'] = _why
+    METRIC_META[_name]['description'] = (
+        f"⛔ RETIRED ({_kind}) — do not use for conclusions. {_why}  "
+        f"Still computed and still written to the CSVs as '{_col}'; removed "
+        f"from the ranking table and the BH family only. See docs/AUDIT.md O1."
+    )
+del _name, _tbl, _col, _kind, _why
