@@ -59,11 +59,15 @@ def test_no_registry_metric_is_still_in_pixels():
 
 
 def test_every_registry_entry_has_metadata():
-    """Live metrics need metadata; retired ones keep theirs so the reason
-    travels with any old CSV column someone looks up."""
-    from napari_pipeline.analysis import RETIRED_METRICS
-    assert set(METRIC_REGISTRY) | set(RETIRED_METRICS) == set(METRIC_META)
-    assert set(METRIC_REGISTRY).isdisjoint(RETIRED_METRICS)
+    """The registry, the plot types and the metadata name the same metrics.
+
+    They are three hand-maintained dicts keyed by the same strings, so the
+    failure mode is a metric that ranks but has no unit, or documentation left
+    behind by a metric that no longer exists.
+    """
+    from napari_pipeline.analysis import METRIC_PLOT_TYPE
+    assert set(METRIC_REGISTRY) == set(METRIC_META)
+    assert set(METRIC_REGISTRY) == set(METRIC_PLOT_TYPE)
 
 
 def test_registry_columns_exist_on_the_measured_frames(blank_7ch):
@@ -113,34 +117,57 @@ def test_two_pixel_sizes_give_different_physical_areas(blank_7ch):
     assert b / a == pytest.approx((0.2167 / 0.18) ** 2, rel=1e-6)
 
 
-# -- P15: the alignment-angle gate -----------------------------------------
+# -- P15: the aspect-ratio gate --------------------------------------------
+# The gate outlived the metric it was written for. It guarded the retired
+# alignment_angle and now guards ecm_angle_deviation, for the same reason: a
+# near-circular region's two principal eigenvalues are nearly equal, so which
+# eigenvector is "major" is decided by noise and the angle is uniform on
+# [0, 90). Reporting that as a measurement puts noise into the ranked table and
+# inflates the BH correction for every other metric.
 
-def test_round_adhesions_report_no_alignment_angle(blank_7ch):
+
+def _textured_ecm(img):
+    """Give ecm_raw a real orientation.
+
+    ecm_angle_deviation takes its reference direction from the intensity
+    field's structure tensor, so a uniform ecm_raw — which is what the shared
+    fixture builds — has no defined orientation anywhere and the metric is
+    correctly NaN for every adhesion. These tests are about the *aspect* gate,
+    so the field has to be able to answer.
+    """
+    out = img.copy()
+    field = np.zeros(img.shape[:2], dtype=np.float32)
+    field[::6, :] = 400.0          # horizontal fibres
+    out[..., CH['ecm_raw']] = field
+    return out
+
+
+def test_round_adhesions_report_no_angle(blank_7ch):
     """A near-circular region has no reliable major axis."""
-    img = _image_with_one_cell_and_adhesions(
-        blank_7ch, [(slice(28, 34), slice(28, 34))])   # 6x6 square, ar ~ 1
+    img = _textured_ecm(_image_with_one_cell_and_adhesions(
+        blank_7ch, [(slice(28, 34), slice(28, 34))]))   # 6x6 square, ar ~ 1
     adh = measure_adhesions(img, pixel_size_um=PIXEL_SIZE)
     assert adh['aspect_ratio'][0] < DEFAULT_MIN_ASPECT_FOR_ALIGNMENT
-    assert np.isnan(adh['alignment_angle'][0])
+    assert np.isnan(adh['ecm_angle_deviation'][0])
 
 
 def test_the_gate_can_be_disabled(blank_7ch):
     """Setting the threshold to 0 recovers the pre-P15 behaviour."""
-    img = _image_with_one_cell_and_adhesions(
-        blank_7ch, [(slice(28, 34), slice(28, 34))])
+    img = _textured_ecm(_image_with_one_cell_and_adhesions(
+        blank_7ch, [(slice(28, 34), slice(28, 34))]))
     gated = measure_adhesions(img, pixel_size_um=PIXEL_SIZE)
     ungated = measure_adhesions(img, pixel_size_um=PIXEL_SIZE,
                                 min_aspect_for_alignment=0)
-    assert np.isnan(gated['alignment_angle'][0])
-    assert not np.isnan(ungated['alignment_angle'][0])
+    assert np.isnan(gated['ecm_angle_deviation'][0])
+    assert not np.isnan(ungated['ecm_angle_deviation'][0])
 
 
 def test_elongated_adhesions_keep_their_angle(blank_7ch):
-    img = _image_with_one_cell_and_adhesions(
-        blank_7ch, [(slice(29, 32), slice(20, 40))])   # 3 x 20, clearly oblong
+    img = _textured_ecm(_image_with_one_cell_and_adhesions(
+        blank_7ch, [(slice(29, 32), slice(20, 40))]))   # 3 x 20, clearly oblong
     adh = measure_adhesions(img, pixel_size_um=PIXEL_SIZE)
     assert adh['aspect_ratio'][0] >= DEFAULT_MIN_ASPECT_FOR_ALIGNMENT
-    assert np.isfinite(adh['alignment_angle'][0])
+    assert np.isfinite(adh['ecm_angle_deviation'][0])
 
 
 # -- P14: measure_cells no longer filters ----------------------------------
@@ -170,7 +197,11 @@ def test_channel_map_matches_the_documented_order():
 
 # -- O1: ECM-mask dependency is declared, not hidden -----------------------
 
-ECM_DEPENDENT_COUNT = 21
+# Was 21 while the retired metrics were still carried as computed columns;
+# 14 of those went in the 2026-08-27 deletion, all of them mask-derived.
+# Hard-coded rather than derived so that adding a mask-dependent metric has to
+# be a deliberate act — the number is the tripwire, not the assertion.
+ECM_DEPENDENT_COUNT = 7
 
 # The two dependency kinds are not interchangeable:
 #   'ecm_mask'    — derived from the binary mask, so limited by mask quality.
@@ -347,49 +378,53 @@ def test_gap_density_counts_holes_not_coverage():
     assert b > a
 
 
-# -- Retirement contract: unlinked, not deleted ----------------------------
+# -- Deletion contract: the skeleton metrics are gone ----------------------
+# Fifteen metrics were removed on 2026-08-27 (AUDIT.md §12). They spent a while
+# as computed-but-unranked columns, which only meant the CSVs carried numbers
+# nobody should read. These tests assert they are actually gone rather than
+# quietly reappearing — the failure mode is someone reintroducing a branch count
+# because "the ECM tab looks empty".
 
-from napari_pipeline.analysis import RETIRED_METRICS
+DELETED_COLUMNS = {
+    'adhesions': ['dist_to_skeleton', 'dist_to_skeleton_um', 'alignment_angle',
+                  'fiber_width', 'fiber_width_um', 'branch_overlap_count',
+                  'local_ecm_curvature', 'local_ecm_curvature_per_um',
+                  'ecm_overlap_frac', 'on_ecm'],
+    'cells':     ['adhesions_on_ecm_frac', 'mean_force_off_ecm'],
+    'ecm':       ['skeleton_length', 'skeleton_length_um', 'mean_fiber_width',
+                  'mean_fiber_width_um', 'branch_points', 'n_branches',
+                  'branch_density', 'branch_density_per_um2',
+                  'mean_branch_length', 'mean_branch_length_um',
+                  'dead_end_ratio', 'sholl_auc', 'sholl_peak'],
+}
 
-RETIRED_KINDS = {'degenerate', 'instrument', 'underpowered'}
 
-
-def test_retired_metrics_are_still_computed(blank_7ch):
-    """Retirement removes a metric from the ranking, never from the CSVs.
-
-    Deleting the column would break every previously written output and make
-    the retirement irreversible without re-running the whole batch.
-    """
+def test_deleted_metrics_are_not_computed(blank_7ch):
     img = _image_with_one_cell_and_adhesions(
         blank_7ch, [(slice(20, 30), slice(20, 23)),
                     (slice(35, 38), slice(35, 38))])
     frames = {'adhesions': set(measure_adhesions(img, pixel_size_um=PIXEL_SIZE).columns),
               'cells': set(measure_cells(img, pixel_size_um=PIXEL_SIZE).columns),
               'ecm': set(measure_ecm(img, pixel_size_um=PIXEL_SIZE))}
-    missing = [(name, col) for name, (table, col, _, _) in RETIRED_METRICS.items()
-               if col not in frames[table]]
-    assert missing == [], f'retired metric stopped being computed: {missing}'
+    back = [(table, col) for table, cols in DELETED_COLUMNS.items()
+            for col in cols if col in frames[table]]
+    assert back == [], f'deleted metric is being computed again: {back}'
 
 
-def test_retired_metrics_are_out_of_the_ranking():
-    """They must not enter METRIC_REGISTRY, which drives ranking and the BH family."""
-    assert set(METRIC_REGISTRY).isdisjoint(RETIRED_METRICS)
+def test_no_registry_entry_points_at_a_deleted_column():
+    """The registry drives the ranking, so a stale entry there is a KeyError in
+    front of a user rather than a quiet gap."""
+    stale = [(name, table, col) for name, (table, col) in METRIC_REGISTRY.items()
+             if col in DELETED_COLUMNS.get(table, ())]
+    assert stale == [], stale
 
 
-def test_every_retirement_states_a_kind_and_a_reason():
-    """A retirement without a stated reason is indistinguishable from a mistake."""
-    for name, (table, col, kind, why) in RETIRED_METRICS.items():
-        assert kind in RETIRED_KINDS, (name, kind)
-        assert len(why) > 60, f'{name}: reason too thin to act on'
-        assert table in ('cells', 'adhesions', 'ecm'), (name, table)
-
-
-def test_retired_metrics_are_marked_in_their_documentation():
-    """Anyone reading the description must see the warning first."""
-    for name in RETIRED_METRICS:
-        desc = METRIC_META[name]['description']
-        assert desc.startswith('⛔ RETIRED'), name
-        assert METRIC_META[name]['retired'] in RETIRED_KINDS
+def test_skan_is_no_longer_imported():
+    """The whole skan dependency went with the skeleton metrics. If it comes
+    back, the dependency has returned without the discussion."""
+    import inspect
+    import napari_pipeline.analysis as analysis
+    assert 'skan' not in inspect.getsource(analysis)
 
 
 # -- The coverage-robust replacements --------------------------------------
