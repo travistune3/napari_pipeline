@@ -7,12 +7,12 @@
 | **Audited at commit** | `725dd06` "changed adhesion segmetnation to work on clover channel" (2026-05-07) |
 | **Fixes landed at** | `6d89849` "fixed fret calculation, statistics, reorganized the pipeline" (2026-08-09) |
 | **Doc last verified** | 2026-08-10 — §10 (P2/v15) and §11 (CM regression) measured fresh; §3.6(b) re-derived from the shipped `output/*.csv` on 2026-08-09 |
-| **Code state** | P2, P3, P6, P15, P16, P23 and `tests/` were committed as `e47a108` on 2026-08-10. The §12 metric retirement and the new metrics are **uncommitted** on top of it |
-| **⚠ This file is gitignored** | `.gitignore:24` ignores `docs/`, and `:109` ignores `/.claude`. So `docs/AUDIT.md`, `docs/snippets/*` and `.claude/CLAUDE.md` exist only on this machine — they are not in the repository and will not survive a fresh clone. Everything the audit establishes lives outside version control |
+| **Code state** | P2, P3, P6, P15, P16, P23 and `tests/` were committed as `e47a108`, the §12 retirement and the 7 new metrics as `2363031`, both on 2026-08-10. On **2026-08-27** the 15 retired metrics were **deleted** (`540d701`), batch outputs gained provenance (`a139d06`), and this file entered version control (`6857527`) |
+| **This file is now tracked** | Fixed 2026-08-27 (`6857527`): `docs/AUDIT.md` and `docs/snippets/*.py` are in the repository; the mouse table and acquisition notes stay ignored. This mattered because §12's reasoning is now the *only* record of fifteen deleted metrics. **`.claude/CLAUDE.md` is still gitignored** (`/.claude`) and still exists only on this machine |
 | **Primary dataset** | `project_folder_bella_summer_2026` — cTnC-I61Q decellularized cardiac fibroblast matrix, VinTS Clover–mRuby2 vinculin tension sensor |
 | **Dataset size** | 78 images, 13 mice (6 images each), 4 genotype folders, 1022×1022 px, **36–97 Z slices** |
 | **Secondary dataset** | `project_folder_fall_2025` — cardiomyocyte CDM, 41 images, 4 mice, 10–30 Z slices. Re-run under v15 on 2026-08-10; see §11 |
-| **Supporting records** | `misc/dECM mice_all.xlsx` (mouse table), `misc/READ ME for folder 251014.docx` (acquisition notes) |
+| **Supporting records** | `docs/dECM mice_all.xlsx` (mouse table — covers all 13 CF mice and **none** of the 4 CM mice), `docs/READ ME for folder 251014.docx` (acquisition notes). Both gitignored |
 | **Scope** | FRET math, projection, segmentation, per-object metrics, batch I/O, and the statistical treatment in the Analysis tab |
 
 **Reading the file references.** The fixes were applied together with a
@@ -119,11 +119,23 @@ project — silently, with no warning.
 Outputs carried no record of the parameters that produced them: no pixel size,
 no FRET coefficients, no LUT, no classifier, no timestamp.
 
+**Extended 2026-08-27 (`a139d06`) — parameters were not enough.** The original
+fix recorded what the run was *configured* with but not what code ran, and that
+gap bit: the CM stacks in `output/` were current while the CSVs beside them were
+eight metric columns behind, because they had been measured before `2363031`
+added the metrics. Nothing in the pipeline could say so. `batch_params.json` now
+also records `git_sha`, `git_dirty`, `classifier_version`, and a **sha256 of the
+model file** — a content hash rather than a path, because `classifier.pkl` is
+overwritten in place by a retrain, so the path is not an identity.
+`ui.stats.provenance_notes()` reads it back and is called by both the Analysis
+tab and `measure_batch.py`. Outputs written before this date carry no `git_sha`
+and say so on load.
+
 #### F9 — The grouping axis hides the disease contrast  · S1 · folder layout
 
 Dox suppresses I61Q (tTA is tet-OFF), so `i61q_nodox` is the *expressing* arm
 and `i61q_dox` is its within-line control — the inverse of what the folder
-names suggest. Confirmed against `misc/dECM mice_all.xlsx`. Grouping by folder
+names suggest. Confirmed against `docs/dECM mice_all.xlsx`. Grouping by folder
 name alone offers no way to express the real factor.
 
 ### 2.2 Sweep — fixed, no effect on correct-path numbers (7A)
@@ -439,15 +451,16 @@ So a significant group difference in fibre width or branch density is fully
 predicted by the coverage difference, with no matrix biology required. Treat any
 such result as provisional until the coverage confound is controlled.
 
-**Superseded 2026-08-10 — 10 of these metrics are now retired outright.** The
+**Superseded 2026-08-10, and deleted 2026-08-27 — 10 of these metrics are gone.** The
 coverage coupling below was re-measured on v15 and is undiminished
 (`branch_density` −0.871, `mean_branch_length` +0.866, `mean_fiber_width`
 +0.792), so flagging them was not enough. See §12. What *has* improved is that
 coverage no longer differs significantly between groups (Kruskal-Wallis
 p = 0.015 → **0.113** at image level, 0.387 at mouse level), so the
 false-positive generator described below has largely defused itself — while the
-instrument remained wrong, which is why retirement rather than a warning was
-the right response. The paragraph below records the earlier, weaker remedy.
+instrument remained wrong, which is why retirement — and then deletion — rather
+than a warning was the right response. The paragraph below records the earlier,
+weaker remedy.
 
 **What was done about it (not gating).** An earlier proposal to suppress these
 metrics when `ecm_is_real=False` was wrong: that flag is about whether the
@@ -458,13 +471,16 @@ project-level boolean. Instead the 20 affected metrics carry
 their description, and an **Include ECM-mask-derived metrics** checkbox (default
 **on**) controls whether they enter the ranking and the BH family. Unchecking
 dropped the family from 38 to 18, which materially relaxed the correction for
-the metrics that do not depend on the mask. Nothing is removed from the CSVs.
+the metrics that do not depend on the mask. At the time nothing was removed from
+the CSVs; 14 of the 20 have since been deleted outright (§12).
 
-*Current state after §12:* the registry holds **30** live metrics, of which
-**7** are `ecm_mask`-gated, 4 read the ECM channel without the mask, and 19 are
-ECM-independent. Unchecking the box now takes the BH family from 30 to 23. Ten
-of the original 20 contaminated metrics were retired outright rather than
-flagged.
+*Current state after §12's deletion (2026-08-27):* the registry holds **30**
+live metrics, of which **7** are `ecm_mask`-gated, 4 read the ECM channel
+without the mask, and 19 are ECM-independent. Unchecking the box now takes the
+BH family from 30 to 23. Ten of the original 20 contaminated metrics were
+deleted rather than flagged, and the 21-metric `depends_on: 'ecm_mask'` count
+that this paragraph's checkbox once gated is now 7 — pinned by
+`tests/test_metrics.py::ECM_DEPENDENT_COUNT`.
 
 > **Root cause #2 (software, new — measured 2026-08-09): the ECM mask is a
 > function of stack depth.** Across the 78 CF images, ECM area fraction tracks
@@ -737,9 +753,9 @@ print(stats.spearmanr(ecm['z'], ecm['ecm_area']))     # rho=+0.797  p=2.8e-18 (b
 
 ## 6. Regression tests
 
-`tests/` — **88 tests**, ~4 seconds, no image data, no classifier, no Qt. Run
+`tests/` — **97 tests**, ~4 seconds, no image data, no classifier, no Qt. Run
 with `pytest`. Everything is built from synthetic arrays in-process, so the
-suite outlives any particular dataset. All 88 pass as of 2026-08-10.
+suite outlives any particular dataset. All 97 pass as of 2026-08-27.
 
 | file | guards |
 |---|---|
@@ -747,7 +763,8 @@ suite outlives any particular dataset. All 88 pass as of 2026-08-10.
 | `test_channel5.py` | F4 and §3.3 — the three-state contract, and that force statistics average measured pixels only. Includes a test asserting `regionprops(...).intensity_mean` **does** return NaN, documenting why the helper exists |
 | `test_projection.py` | F1, P3 — duplicating every slice must not change the projection. This is the permanent guard on the depth artifact |
 | `test_identity.py` | F5, F7, P16 — both filename layouts parse, the patterns do not cross-match, `'unknown'` stays visible, and pixel size is read from image metadata |
-| `test_metrics.py` | P14, P15, P16 — unit conversions, every registry entry resolving to a real column, the alignment-angle gate, and the 7-channel order |
+| `test_metrics.py` | P14, P15, P16, §12 — unit conversions, every registry entry resolving to a real column, the aspect-ratio gate (ported from `alignment_angle` to `ecm_angle_deviation` when the former was deleted), the 7-channel order, and the §12 **deletion contract**: the fifteen metrics stay gone, no registry entry points at a deleted column, and `skan` does not come back. The dilation experiment that condemned the skeleton metrics lives here too — it computes the skeleton locally, so it survived the deletion and is the executable form of §12's argument |
+| `test_provenance.py` | F8 — the recorded identity round-trips, the model fingerprint tracks content rather than path, and each staleness case (older commit, stale classifier version, retrained model, missing `batch_params.json`) produces a note. Also asserts a *fresh* output produces no WARN: a warning that fires always stops being read |
 
 **It found a bug on the first run.** `read_pixel_size_um` accepted any
 "plausible micron-scale" value when no unit was recorded — but `tifffile`
@@ -997,7 +1014,12 @@ channel versus 0.638 on CF's sensitized-emission proxy. Folded into O1 above.
 1. **P3 did not fully transfer** (ρ = +0.365, p = 0.019) — **resolved
    2026-08-10, see §13. It is biology, not an artifact.**
 2. **Force coverage is poor** — median `force_valid_frac` 0.642, and 16.2% of
-   adhesions with no measurable force at all. Folded into O5 above.
+   adhesions (731 / 4523) reporting no force. Folded into O5 above.
+   *Corrected 2026-08-27:* "no measurable force **at all**" was too strong.
+   **Zero** adhesions have `force_valid_frac == 0`; all 731 sit below the 0.5
+   reporting gate in `_adhesion_force_stats`, which suppresses the mean rather
+   than finding nothing to average. The 16.2% is right; the description of it
+   was not.
 
 **Saturation — B1's figure confirmed.** Measured across all 41 raw CM stacks
 (`>= 65535`, before any subtraction, which is where B1 moved the check):
@@ -1028,7 +1050,7 @@ falls through to `default_channel_map()`, which is correct for CM. Then
 
 ---
 
-## 12. Metric retirement — 15 unlinked, 7 added
+## 12. Metric retirement, then deletion — 15 removed, 7 added
 
 Measured on `output_v15` (78 CF images, 13 mice) on 2026-08-10. Two quantities
 decide it. **Coverage coupling** is Spearman ρ against ECM area fraction — a
@@ -1037,12 +1059,38 @@ biology. **Reliability** is the between-mouse share of image-level variance: at
 n = 3 vs 4, a metric whose variance is almost all *within* mouse cannot resolve
 a group difference no matter how many fields are imaged.
 
-Retired metrics are **unlinked, not deleted**. Every column is still computed
-and still written to `cells.csv` / `adhesions.csv` / `ecm.csv`, so old outputs
-stay readable and any of them can be re-examined. They are removed from
-`METRIC_REGISTRY` — the ranking table, the plot dropdown, and the BH family —
-and each carries its reason in `METRIC_META[...]['retired_reason']`, surfaced
-in the UI. The machinery is `analysis.RETIRED_METRICS`.
+> ### ⚠ Read this before reintroducing any metric named below
+>
+> **These fifteen metrics were deleted on 2026-08-27 (`540d701`).** The code,
+> the CSV columns and the whole `skan` dependency are gone — 473 lines out of
+> `analysis.py`. **This section is the only surviving record of why**, which is
+> why the file was put under version control the same day.
+>
+> They were retired-but-still-computed between 2026-08-10 and 2026-08-27:
+> unlinked from the ranking and the BH family, yet still measured and still
+> written to every CSV, on the reasoning that old outputs should stay readable.
+> In practice that only meant the CSVs carried numbers nobody should read. For
+> exploratory work a column that cannot support a conclusion is not worth
+> carrying; the *finding* is worth carrying, and that is this table.
+>
+> The deletion changed **no live number**: all 30 registry metrics are
+> bit-identical across both datasets before and after, exact equality with NaN
+> patterns included, row counts unchanged (CM 222/4523/41, CF 483/27856/78).
+> That is expected — no live metric read any of this machinery — but it was
+> measured rather than assumed.
+>
+> `tests/test_metrics.py::test_deleted_metrics_are_not_computed` keeps them
+> gone, `test_no_registry_entry_points_at_a_deleted_column` catches a stale
+> registry entry, and `test_skan_is_no_longer_imported` catches the dependency
+> coming back. The dilation experiment that condemned the skeleton metrics is
+> preserved as a runnable test — it computes the skeleton locally, so it
+> survived the deletion and is now the executable form of the argument below.
+>
+> **What was kept.** Channel 2 (`ecm_skeleton`) is still written to the
+> 7-channel output: it is drawn as a napari overlay for visual QC, and
+> narrowing the array would invalidate every `*_segmented.tiff` on disk.
+> `DEFAULT_MIN_ASPECT_FOR_ALIGNMENT` was kept too — the aspect-ratio gate
+> outlived `alignment_angle` and now guards `ecm_angle_deviation`.
 
 ### Degenerate — the value barely varies, so it carries no information
 
@@ -1087,9 +1135,12 @@ Polarization` (0.174), `Ripley's L` (0.180), `Adhesion Orientation Agreement`
 (0.111) are all underpowered **on this dataset at this n**, but they are valid
 measurements of real quantities. Low reliability is a property of the
 dataset, not of the instrument, and more mice would fix it — so they stay
-linked rather than being retired. The distinction is deliberate:
-`RETIRED_METRICS` records `'degenerate'` and `'instrument'` kinds for defects
-that no amount of extra data would repair.
+linked rather than being retired — and, later, they are the reason the deletion
+was safe to make. The distinction is deliberate: only `'degenerate'` and
+`'instrument'` kinds were removed, both being defects that no amount of extra
+data would repair. **Nothing merely underpowered was deleted**; had any of the
+fifteen been in this category, more mice would have rescued it and deleting it
+would have thrown away signal.
 
 ### Added — 7 coverage-robust metrics
 
@@ -1210,3 +1261,109 @@ It reuses `batch._worker_init`'s pool and reports per-file progress; 41 images
 Run independently twice on 2026-08-10 — single-process and pooled — and the two
 agree to every digit reported above, which is also the check that the pooled
 rewrite is faithful.
+
+---
+
+## 14. CM re-run reproduced end to end — 2026-08-27
+
+The CM project was retrained and re-processed from scratch on 2026-08-27, to
+check whether "the CM data has not been reanalysed in a long time" hid a real
+drift. It did not, and the reason is worth recording because the question keeps
+coming back in a misleading form.
+
+**Method.** `retrain_from_annotations.py` on the 8 stored annotated images, then
+a full 41-image batch on 30 workers, then `measure_batch.py` — ~10 minutes end
+to end. The old directories were kept as `output_STALE_v9_april2026/` and
+`output_STALE_v15_20260810/`.
+
+| | April (v9) | Aug 10 (v15) | Aug 27 (v15) |
+|---|---|---|---|
+| adhesions | 149 | 4523 | **4523** |
+| cells | 234 | 222 | **222** |
+| median force | 10.36 pN | 3.81 pN | **3.81 pN** |
+| adhesions > 7 pN | **99.3%** | 0.0% | **0.0%** |
+| p99 force | 17.34 pN | 5.04 pN | **5.04 pN** |
+| columns, cells/adh/ecm | 21/24/15 | 26/31/20 | 28/32/25 |
+
+**Every shared column is bit-identical between Aug 10 and Aug 27** — 26 cells,
+31 adhesions, 20 ecm, retired columns included, not merely the registry
+metrics. The RF is seeded (`random_state=42`) and no commit after `6d89849`
+touched projection, FRET, segmentation or the classifier, so this is the
+expected result; it had simply never been demonstrated.
+
+**Why the metric work of August moved nothing.** This is the part that misleads.
+The three kinds of change made then have very different footprints, and only one
+touches a number:
+
+1. **Retirement changed nothing by design** — retired columns were still
+   computed and still written. Column counts only ever went *up*: ecm 15 → 20 →
+   25.
+2. **The µm conversion was a registry re-pointing**, `('cells','area')` →
+   `('cells','area_um2')`, with the pixel column surviving alongside. What the
+   ranking table *displays* changed units; what was measured did not.
+3. **Seven metrics were genuinely added** — and those, exactly, are the eight
+   columns the Aug 10 CSVs were missing. That part *was* stale, and the
+   re-measure fixed it.
+
+The one true deletion, `measure_cells(min_cell_area=500)`, was a no-op:
+`extract_masks` already enforces 5000 px² and the smallest labelled cell in the
+data is 5149 px². So almost all of the August metric work was about *deciding
+which numbers to trust*, not recomputing them — which is why the re-run was
+cheap to verify and why "we changed a lot of metrics" does not imply "the
+numbers changed".
+
+---
+
+## 15. Adhesion splitting is not load-bearing — measured 2026-08-27
+
+`segmentation._split_adhesion_branches` splits merged adhesions at skeleton
+branch points: skeletonize the blob, delete pixels with ≥3 skeleton neighbours,
+label the surviving arms, hand every blob pixel to its nearest real arm. Three
+live registry metrics depend on the outcome — `Cell Adhesion Count`,
+`Adhesion Density`, `Adhesion Area` — and nothing in `tests/` covered it.
+
+This was worth checking twice over, because the splitter rests on exactly the
+assumption §12 condemned everywhere else: medial-axis topology, at a much
+smaller scale where boundary roughness matters more.
+
+*Reproduce:* `docs/snippets/measure_adhesion_split.py <project> <output_dir>`.
+It needs no prediction pass — splitting only relabels pixels, so connected
+components of channel 6's binary union reconstruct the pre-split state — and it
+verifies that reconstruction against the shipped label count before reporting
+(41/41 and 78/78 images reproduced).
+
+| | CM | CF |
+|---|---|---|
+| components before split | 5433 | 37856 |
+| adhesions after | 5477 (**+0.8%**) | 39593 (**+4.6%**) |
+| components actually split | 41 (0.8%) | 1214 (3.2%) |
+| arms per component | 1→5392, 2→38, 3→3 | 1→36642, 2→880, 3→217, … 9→1 |
+| Adhesion Area, median px² | 39.0 → 39.0 | 33.0 → 35.0 |
+| Adhesion Area, p95 px² | 120 → 116 | 173 → 154 |
+| aspect ratio, median | 2.40 → 2.40 | 2.15 → 2.18 |
+
+**The concern was overstated.** Splitting touches under 1% of CM components and
+3.2% of CF's, and moves the dependent metrics by fractions of a percent at the
+median. It does what it is meant to — the p95 area falls (173 → 154 on CF), i.e.
+it trims the merged tail without disturbing the bulk. Replacing it with an
+EDT-watershed splitter would be effort spent on a 1–5% correction, and would
+carry real risk: `peak_local_max` takes every local maximum of the distance
+ridge, and the ridge of an *elongated* object wobbles, so a single long adhesion
+beads into several. Adhesions here are elongated (median aspect ratio 2.34 on
+CM). If it is ever revisited, h-maxima (dynamics-based) markers are the right
+tool — `h` asks "is there a neck?" where `min_distance` asks "are these peaks
+far apart?", and only the first question is the right one for a long object.
+
+**Two defects found and left in, deliberately.**
+
+- `min_arm_skel = 10` is raw pixels and is **not** scaled by `pixel_size_um`,
+  unlike every other size constant in `segmentation.py` — 1.8 µm on CM against
+  2.2 µm on CF. Genuine, but its entire blast radius is the 1–5% above, so it is
+  not worth a re-run of its own. Fix it opportunistically when something else
+  forces one.
+- `min_adhesion_area` is applied **before** the split and not re-applied after,
+  so in principle a split can emit sub-threshold arms. The 3D sibling pipeline
+  re-applies its size filter after watershed splitting for exactly this reason.
+  Measured here: **zero** such fragments on either dataset. Voronoi assignment
+  hands every blob pixel to an arm, so arms cannot be slivers — the 3D case
+  needs the re-filter because watershed genuinely can carve small pieces.
