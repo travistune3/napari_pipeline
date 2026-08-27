@@ -8,9 +8,11 @@ and saves genotype-grouped output matching analysis_pipeline.py format.
 """
 
 import csv
+import hashlib
 import json
 import os
 import re
+import subprocess
 import time
 import traceback
 import numpy as np
@@ -405,11 +407,71 @@ def process_single_file(filepath, params, lut_eff, lut_force, seg_model_path=Non
     return pp['segmented_7ch']
 
 
+def _git_sha():
+    """Short SHA of the working tree that produced this run, or None.
+
+    ``dirty`` is reported separately: a SHA alone is a claim about the code
+    that is false whenever there are uncommitted edits, and an unattended run
+    is exactly when nobody notices.
+    """
+    repo = Path(__file__).resolve().parent.parent
+    try:
+        sha = subprocess.run(
+            ['git', '-C', str(repo), 'rev-parse', '--short', 'HEAD'],
+            capture_output=True, text=True, timeout=10,
+        )
+        if sha.returncode != 0:
+            return None, None
+        status = subprocess.run(
+            ['git', '-C', str(repo), 'status', '--porcelain'],
+            capture_output=True, text=True, timeout=10,
+        )
+        dirty = bool(status.stdout.strip()) if status.returncode == 0 else None
+        return sha.stdout.strip(), dirty
+    except (OSError, subprocess.SubprocessError):
+        return None, None
+
+
+def _file_fingerprint(path):
+    """Identify a file by content, not by name.
+
+    ``classifier.pkl`` is overwritten in place by a retrain, so the path is not
+    an identity — two runs naming the same path can have used different models.
+    The digest is what makes "were these outputs made with the model I have
+    now?" answerable at all.
+    """
+    if path is None:
+        return None
+    path = Path(path)
+    try:
+        h = hashlib.sha256()
+        with open(path, 'rb') as f:
+            for chunk in iter(lambda: f.read(1 << 22), b''):
+                h.update(chunk)
+        stat = path.stat()
+        return {
+            'path':   str(path),
+            'sha256': h.hexdigest(),
+            'bytes':  stat.st_size,
+            'mtime':  time.strftime('%Y-%m-%dT%H:%M:%S',
+                                    time.localtime(stat.st_mtime)),
+        }
+    except OSError:
+        return {'path': str(path), 'sha256': None, 'bytes': None, 'mtime': None}
+
+
 def _write_batch_params(output_dir, params, lut_path, file_list):
     """Record what produced this set of outputs, next to the outputs.
 
     Without this a stack of *_segmented.tiff files carries no trace of the
     force ceiling, pixel size, or classifier they were made with.
+
+    The code identity matters as much as the parameters. A fix in the code does
+    not retroactively fix a file already on disk, so outputs and the analysis
+    that reads them can silently disagree about which pipeline they belong to
+    — this has already happened once, when a set of CM stacks stayed current
+    while the CSVs beside them were eight metric columns behind with nothing to
+    say so.
     """
     # Record the size actually used, which for a project that does not set
     # pixel_size_um comes from the image metadata rather than params.json.
@@ -418,6 +480,7 @@ def _write_batch_params(output_dir, params, lut_path, file_list):
         resolved = resolve_pixel_size_um(file_list[0]['path'], params,
                                          warn=False)
 
+    git_sha, git_dirty = _git_sha()
     payload = {
         'timestamp':      time.strftime('%Y-%m-%dT%H:%M:%S'),
         'n_files':        len(file_list),
@@ -426,6 +489,13 @@ def _write_batch_params(output_dir, params, lut_path, file_list):
                               else 'image metadata'),
         'force_ceiling_pn': params.get('force_ceiling_pn', 7.0),
         'lut_path':       str(lut_path) if lut_path else None,
+        # Code identity. classifier_version is the version this run *required*
+        # — PixelClassifier.load rejects anything else — so it pins the feature
+        # definition even though the model file is fingerprinted separately.
+        'git_sha':            git_sha,
+        'git_dirty':          git_dirty,
+        'classifier_version': PixelClassifier._VERSION,
+        'classifier':         _file_fingerprint(params.get('seg_model_path')),
         'params':         params,
     }
     out = Path(output_dir) / 'batch_params.json'

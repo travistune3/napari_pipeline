@@ -21,7 +21,7 @@ from napari_pipeline.segmentation import REFERENCE_PIXEL_SIZE_UM
 from .constants import DEFAULT_OUTPUT_DIR, PARAMS_PATH
 from .stats import (
     _bh_correct, _clean_factor, _metric_xlabel, _read_manifest,
-    _read_metadata_csv,
+    _read_metadata_csv, provenance_notes,
 )
 
 
@@ -499,6 +499,13 @@ class AnalysisTab(QWidget):
         group_names = [p.name.replace('_segmented.tiff', '') for p in found]
         paths       = list(found)
 
+        # Say so *before* the load, not after: the point of the warning is to
+        # let someone stop and re-run rather than spend the load and then read
+        # numbers they were going to distrust anyway.
+        self._provenance_notes = provenance_notes(self._batch_output_dir)
+        for note in self._provenance_notes:
+            print(f"[BatchAnalysis] {note}")
+
         self.load_batch_btn.setEnabled(False)
         self.batch_status_label.setText(
             f"Loading {', '.join(group_names)}…")
@@ -653,6 +660,9 @@ class AnalysisTab(QWidget):
         if n_dropped:
             lines.append(f"({n_dropped} image(s) excluded: no "
                          f"'{gcol}' value)")
+        # Staleness sits with the counts rather than in the console, because
+        # the console scrolls and this is the panel someone reads a result off.
+        lines.extend(getattr(self, '_provenance_notes', []))
         self.batch_status_label.setText('\n'.join(lines))
 
     def _series_at_level(self, metric_name, level=None, group_by=None):
