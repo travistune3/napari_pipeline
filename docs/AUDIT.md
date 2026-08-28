@@ -6,7 +6,7 @@
 |---|---|
 | **Audited at commit** | `725dd06` "changed adhesion segmetnation to work on clover channel" (2026-05-07) |
 | **Fixes landed at** | `6d89849` "fixed fret calculation, statistics, reorganized the pipeline" (2026-08-09) |
-| **Doc last verified** | 2026-08-10 — §10 (P2/v15) and §11 (CM regression) measured fresh; §3.6(b) re-derived from the shipped `output/*.csv` on 2026-08-09 |
+| **Doc last verified** | 2026-08-27 — §14–§17 measured fresh (CM re-run, adhesion splitting, the NaN decomposition behind O5/O6). §10 (P2/v15) and §11 (CM regression) date from 2026-08-10; §3.6(b) from 2026-08-09 |
 | **Code state** | P2, P3, P6, P15, P16, P23 and `tests/` were committed as `e47a108`, the §12 retirement and the 7 new metrics as `2363031`, both on 2026-08-10. On **2026-08-27** the 15 retired metrics were **deleted** (`540d701`), batch outputs gained provenance (`a139d06`), and this file entered version control (`6857527`) |
 | **This file is now tracked** | Fixed 2026-08-27 (`6857527`): `docs/AUDIT.md` and `docs/snippets/*.py` are in the repository; the mouse table and acquisition notes stay ignored. This mattered because §12's reasoning is now the *only* record of fifteen deleted metrics. **`.claude/CLAUDE.md` is still gitignored** (`/.claude`) and still exists only on this machine |
 | **Primary dataset** | `project_folder_bella_summer_2026` — cTnC-I61Q decellularized cardiac fibroblast matrix, VinTS Clover–mRuby2 vinculin tension sensor |
@@ -354,6 +354,15 @@ Ordered by how much it would change a published conclusion.
 headline by 3.2×, which is larger than every software fix in this document
 combined, and it is not fixable in software.
 
+*Reinforced 2026-08-27.* O5's pixel decomposition found CF's acceptor running
+**12× dimmer than its donor**, which is very likely the same fact as the
+anomalous G = 0.19 rather than a second oddity, and which predicts the large
+censored fraction at the force ceiling. O6 is now supported by direct
+measurement, not only by the G sweep. The software queue below (P25–P33) is
+real but none of it moves a number the way O6 does — the exception is that
+**O8 has been demoted, not promoted**: the external check it proposes is the
+best available answer to O6, and the data for it is not on this machine.
+
 ### O1 — ECM segmentation is unreliable  (part software, part experiment)
 
 Before the fixes: median ECM fraction 1.000, **46 of 78 images >99% ECM**,
@@ -563,11 +572,48 @@ the fixes here make the absence visible instead of converting it into force.
 
 **CM is worse than CF on this axis** (measured 2026-08-10). Under v15, CF reaches
 full force coverage for 11 of 13 mice, but CM's median `force_valid_frac` is
-**0.642** (5th percentile 0.394) and **16.2% of its 4,523 adhesions have no
-measurable force at all**. Censoring is from the high-force end — low efficiency
+**0.642** (5th percentile 0.394) and **16.2% of its 4,523 adhesions (731) report
+no force**. Censoring is from the high-force end — low efficiency
 maps above the ceiling and becomes NaN — so CM's reported 3.79 pN is a median
 over the measurable subset and is biased low against whatever those pixels
 would have read. The censoring is doing its job; the acquisition is the limit.
+
+**Where the unmeasurable pixels actually come from — measured 2026-08-27.** The
+sentence above said "no measurable force at all", which was too strong, and the
+attribution to acceptor SNR was an assumption rather than a measurement. Six
+images per dataset were re-projected and every adhesion pixel classified by
+*why* it has no force. `docs/snippets/` has no runner for this yet; the working
+script is reproduced in §16.
+
+| adhesion pixels | CM | CF |
+|---|---|---|
+| measurable | 73.2% | 85.2% |
+| **no sensor signal anywhere in Z** (acceptor sub-threshold or saturated in every slice) | **0.6%** | **0.0%** |
+| **censored: efficiency ≤ 0.1507, i.e. force above the 7 pN ceiling** | **26.2%** | **14.7%** |
+
+**Almost none of it is missing signal.** The unmeasurable pixels are ones where
+the sensor is present and reports an efficiency below the floor. The donor is
+*equally bright or brighter* there — CM clover 2257 in unmeasurable pixels
+against 2074 in measurable ones — so the classifier is finding real vinculin,
+not hallucinating adhesions in empty regions. What differs is the acceptor:
+3227 → 2594 on CM.
+
+Two consequences.
+
+1. **`force_valid_frac == 0` does not mean "no signal".** It means no pixel of
+   that adhesion landed inside the calibrated band. CF's 1,913 such adhesions
+   are, on the sampled images, entirely *censored* rather than dark.
+2. **This does not contradict the 89%-of-voxels figure above.** The acceptor
+   threshold is applied per Z-slice and the projection weights by validity
+   across Z, so a pixel survives if any slice was valid. The threshold thins the
+   sample rather than killing pixels — which is why it almost never shows up as
+   a dead pixel after projection.
+
+**A quarter of CM's adhesion area is reading above the sensor's calibrated
+range.** That is not a tail. Either the force distribution genuinely extends
+past 7 pN and the reported medians are right-censored (this section's reading),
+or low efficiency is not reporting force at all — see O6, which this measurement
+strengthens considerably.
 
 ### O6 — abt / dbt / G derivation is unknown  (experiment) — **now the dominant uncertainty**
 
@@ -588,6 +634,33 @@ the NaN semantics, the mean projection — is smaller than the uncertainty sitti
 in this one unverified constant. The pipeline's central number, "per-mouse
 median 2.27 pN, comfortably inside the published band", is a statement about
 G = 0.19 as much as about the data.
+
+**New evidence, 2026-08-27 — the donor/acceptor imbalance.** O5's pixel
+decomposition measured mean background-subtracted intensities inside adhesions,
+and the two datasets sit in completely different regimes:
+
+| | donor (clover) | acceptor (ruby) | ratio |
+|---|---|---|---|
+| CM | 2074 | 3227 | **0.64** |
+| CF | 1506 | **125** | **12.0** |
+
+**CF's acceptor is twelve times dimmer than its donor; CM's is brighter than
+its donor.** A G of 0.19 is what it takes to reconcile a 12× imbalance into
+plausible efficiencies, so the anomalous G and the dim acceptor are very
+likely the same fact seen twice rather than two independent oddities. That
+matters because the alternatives are not distinguishable from the data as it
+stands: a genuinely dim acceptor, acceptor photobleaching, and **immature or
+non-fluorescent mRuby2 leaving donor-only sensor species** all depress
+efficiency the same way, and only the last is a systematic bias that a G fit
+would absorb and hide. It also predicts a large censored fraction at the
+ceiling, which is exactly what O5 measures (14.7% of CF adhesion pixels,
+26.2% of CM's).
+
+*What would settle it:* an acceptor-photobleaching FRET measurement, or a
+donor-only and acceptor-only control, either of which gives G and the
+bleed-through coefficients directly instead of by fit. Until then the force
+*scale* is provisional on both datasets, and the censored fraction cannot be
+read as "forces above 7 pN".
 
 **The CM dataset is a partial sanity check (2026-08-10).** CM runs the same
 sensor through the same code at G = 1.725 and lands at a per-mouse median
@@ -616,7 +689,15 @@ states this limit in its footer.
 The acquisition folder ships `analysis/raw_force` and `analysis/seg_force_stacks`
 produced by an earlier pipeline. These have never been compared against this
 one. *What it would take:* an afternoon; it would be the strongest available
-external check on the force numbers.
+external check on the force numbers — and given O6, an external check on the
+force scale is now the single most valuable thing available.
+
+**Blocked, 2026-08-27: that data is not on this machine.** Searched for
+`raw_force`, `seg_force_stacks` and `fixed_stacks` under the repository and the
+Documents tree; nothing. The `bella_cf_decm_251014/` folder named in
+`.gitignore` does not exist locally either. So this is not "an afternoon" until
+someone copies the acquisition folder over — it should not sit in the plan as
+cheap work when the prerequisite is missing.
 
 ### Pipeline items needing a design decision
 
@@ -633,6 +714,15 @@ Locations are current-tree (`6d89849`).
 | ~~P14~~ | **DONE — deleted, not wired in.** The `min_cell_area=500` default scaled to 345 px while segmentation had already dropped everything under 3451 px, so it could never fire. Wiring it in would have been worse: a second threshold at measurement time can only remove cells that are present in the segmented stack but absent from `cells.csv`, making the two disagree silently. Segmentation owns the threshold | `analysis.py:453,466-473` |
 | P22 | **Measured; blocked on O6, do not switch yet.** See §9 — the two projection methods differ by a median 12% (up to 26%) at the current G = 0.19, but agree to ~3% at G = 1.0. The disagreement is a symptom of the anomalous G, not an independent defect. The 1:1 stoichiometry half of this item is **closed**: VinTS is a single-chain Clover–linker–mRuby2, so donor and acceptor are 1:1 by construction | `projection.py:254-268` |
 | ~~P23~~ | **DONE — closed by removal, not by wiring.** `fret_projection` is gone and weighted mean is the only FRET projection. Max takes the single brightest slice per pixel, so it reports the extreme of a noisy per-slice efficiency rather than an estimate of it; keeping an unreachable second code path was worse than deleting it | `projection.py` |
+| P25 | **Report `n` in the ranking table.** The table shows a metric identically whether it rests on 483 cells or 133 (§16). Cheapest fix for the largest share of that section — a column, not a module | `ui/analysis_tab.py:188-191` |
+| P26 | **A `checks.py` degradation-notes module**, on the sibling 3D pipeline's `saved_check.py` doctrine: pure functions, `list[str]` out, called by both the Analysis tab and `measure_batch.py` so a warning is one string rather than two that drift. Content is already measured in §16. Lower priority than P25 after the mouse-level check showed no mouse is ever lost | new module |
+| P27 | **Unify the pixel-size source between GUI and headless** — see §17. Route `ui/segment_tab.py` through `resolve_pixel_size_um` as `batch.py` does | `batch.py:151`, `ui/segment_tab.py:902` |
+| P28 | **Record the channel plane-order signature** in `batch_params.json` and warn when a run's signature differs from the one the classifier was trained under. Catches a wholesale channel mis-map, which `warn_channel_collisions` cannot (§17) | `batch.py:408`, `fret.py:34-70` |
+| P29 | **Put `n_z` and `depth_um` in the manifest** so the depth covariate of §13 is reachable without re-reading raw TIFs, and so the CM/CF depth difference is visible in the data (§17) | `batch.py:437-460` |
+| P30 | **Scale `min_arm_skel` by `pixel_size_um`.** Real, but §15 bounds its effect at 1–5% of adhesions — bundle it with the next re-run rather than doing it alone, since adopting it invalidates existing outputs | `segmentation.py:342` |
+| P31 | **Make `ui/stats.py` importable without Qt** by deferring `from .app import main` inside a wrapper (§17) | `ui/__init__.py:10` |
+| P32 | **`--steps` for partial re-runs**, as `batch.py --steps` does in the sibling 3D pipeline: re-measuring should not require re-predicting. Restructuring of `run_batch`, not an afternoon | `batch.py:462` |
+| P33 | **Reliability as a first-class column.** The between-mouse variance share was computed for §12's retirement but never surfaced; it is what separates "large effect" from "large effect that is entirely within-mouse" | `ui/analysis_tab.py` |
 
 ---
 
@@ -1367,3 +1457,145 @@ far apart?", and only the first question is the right one for a long object.
   Measured here: **zero** such fragments on either dataset. Voronoi assignment
   hands every blob pixel to an arm, so arms cannot be slivers — the 3D case
   needs the re-filter because watershed genuinely can carve small pieces.
+
+---
+
+## 16. Where the NaNs are, and why — 2026-08-27
+
+Twelve of the thirty live registry metrics carry more than 5% NaN on both
+datasets, and nothing in the pipeline reports it. The NaNs are almost all
+*correct* — the pipeline declining to report a number it cannot support, which
+is the same discipline as the force ceiling — but they are invisible, and they
+come from three unrelated causes that had been getting lumped together.
+
+| metric | CM NaN | CF NaN | cause |
+|---|---|---|---|
+| `Mean Force On ECM` | **51.8%** | 20.7% | position gate |
+| `Force Direction vs ECM` | 17.6% | **72.5%** | position gate |
+| `Adhesion Force–Size Slope` | 33.3% | 34.2% | needs ≥5 measurable adhesions |
+| `Adhesion–Matrix Angle Deviation` | 29.1% | 18.4% | aspect + gradient-energy gate |
+| `Adhesion Orientation Agreement` | 21.6% | 28.4% | needs ≥3 measurable adhesions |
+| `Ripley's L` | 18.0% | 20.9% | needs ≥3 adhesions |
+| mean / max / median / total force | 16.2% | 20.4% | force ceiling — see O5 |
+| `Adhesion ECM Embedding`, `Adhesion Size (area-weighted)` | 9.9% | 14.7% | needs ≥1 adhesion |
+
+### Cause 1 — the force ceiling
+
+Covered in O5. Not missing signal: 0.0–0.6% of adhesion pixels are dark, while
+14.7–26.2% are censored above 7 pN.
+
+### Cause 2 — too few adhesions, and the cells are fragments
+
+The count gates are unremarkable in themselves, but the cells that trip them are
+not random. Cells with **zero** adhesions sit hard against the segmentation size
+floor:
+
+| | zero-adhesion cells | cells with adhesions | floor |
+|---|---|---|---|
+| CM | median 8,291 px² (min 5,368) | 43,564 px² | 5,000 |
+| CF | median 13,628 px² (min 3,569) | 36,604 px² | 3,451 |
+
+Five times smaller than a real cell, at the threshold, with much lower ECM
+coverage (CM 0.003 vs 0.026). These are edge-cropped cells, debris that passed
+the filter, or over-segmentation slivers — 22/222 on CM, 71/483 on CF, spread
+across 16/41 and 34/78 images rather than concentrated in a few bad fields.
+**This is a cell-segmentation observation, not an adhesion one**, and it is the
+first thing to look at if `Cell Area` or `Adhesion Density` ever behaves oddly.
+
+### Cause 3 — two position gates that pull in opposite directions
+
+This one is worth understanding because it looks like a bug and is not.
+
+- `Mean Force On ECM` needs ≥1 measurable adhesion whose centroid **is on** ECM.
+- `Force Direction vs ECM` needs the cell centroid to be **off** ECM — if the
+  cell centre is already inside the mask, "direction to the nearest ECM pixel"
+  is a sub-pixel artifact of the distance transform, not a direction.
+
+They are near mirror images, and both are driven by ECM coverage:
+
+| | ECM coverage | Mean Force On ECM | Force Direction vs ECM |
+|---|---|---|---|
+| CM | 0.291 | **51.8% NaN** | 17.6% NaN |
+| CF | 0.638 | 20.7% NaN | **72.5% NaN** |
+
+The anti-correlation is O1 propagating into the metric table. It also means
+**the CM and CF versions of these two metrics are not computed over comparable
+populations**, which matters for any cross-dataset statement.
+
+### How much does this actually distort the result? Less than it looks
+
+Checked across all 30 metrics on both datasets at the mouse level, which is what
+the Analysis tab reports: **no mouse is ever reduced to zero contributing rows.**
+The single worst case is `Force Direction vs ECM` on CF, where one mouse of
+thirteen drops to **2 cells**. Aggregation is per mouse and each mouse carries
+many cells, so a 72.5% cell-level loss does not translate into a comparable loss
+of statistical footing.
+
+So this is a **reporting** defect, not a correctness one. What remains wrong:
+the ranking table shows a metric identically whether it rests on 483 cells or
+133; the mouse resting on 2 cells is invisible; and nothing warns that the two
+position-gated metrics measure different populations on the two datasets.
+
+*Reproduce:* the decomposition script is not yet in `docs/snippets/`. It
+re-projects six images per dataset with `project_channels`, then for adhesion
+pixels classifies `eff` as non-finite (no valid voxel in Z) versus finite but
+≤ `eff_floor_from_force_ceiling(7.0, ...)` = 0.1507, and compares mean
+background-subtracted donor and acceptor intensity between the two groups.
+
+---
+
+## 17. Smaller findings from the 2026-08-27 session
+
+**The CF channel plane order is not 1–5.** Read from the ImageJ `Labels` tag,
+the stored planes are the original ND2 channels `c:2, 6, 5, 4, 1` — six acquired,
+five kept, reordered. CM is a plain `c:1, 2, 3, 4, 5`. **Both are invariant
+across every file** (41/41 and 78/78), so nothing is currently wrong, but the
+CF index→identity mapping is arbitrary and is carried entirely by five integers
+in `params.json`, verifiable only against the acquisition README.
+`fret.warn_channel_collisions` cannot catch a wholesale mis-map; recording the
+plane-order signature in `batch_params.json` would.
+
+**Z spacing is in the file metadata and is unused.** CM 0.29679 µm/slice, CF
+0.3 µm — uniform within each dataset. So physical stack depth is **CM 3.0–8.9 µm
+(10–30 slices)** against **CF 10.8–29.1 µm (36–97 slices)**: CF volumes are
+3–4× physically deeper, which no code or document currently records. Note this
+does *not* change §13 — within a dataset the spacing is constant, so µm depth is
+a monotonic rescale of slice count and the Spearman correlation is identical
+(ρ = +0.365 either way on CM). The value is cross-dataset comparison only.
+
+**GUI and headless disagree about pixel size.** `batch.py` takes
+`params['pixel_size_um']`; `ui/segment_tab.py` takes `classifier.pixel_size_um`.
+They agree today because both projects set the key and both models were trained
+at it, but they diverge the moment a classifier trained at one size is loaded
+into a project configured at another — and the divergence lands on
+`min_cell_area` and `cell_closing_radius`, silently changing cell instance
+segmentation between what was tuned in the GUI and what the batch produced.
+`resolve_pixel_size_um` already encodes the project's doctrine; both paths
+should route through it.
+
+**`ui/stats.py` is Qt-free but importing it is not.** `ui/__init__.py` does
+`from .app import main`, and `app.py` imports napari and qtpy at module scope,
+so `from napari_pipeline.ui.stats import ...` pulls in Qt regardless. The
+headless scripts still work; the module docstring's promise is not delivered.
+Deferring that import inside a `main()` wrapper fixes it.
+
+**`min_arm_skel = 10` is unscaled.** Inside
+`segmentation._split_adhesion_branches`, in raw pixels — 1.8 µm on CM against
+2.2 µm on CF — while every other size constant in that file goes through
+`scale_px_area` / `scale_px_linear`, including the nuclear-watershed seed
+distance twenty lines above it. Real, but §15 measured its blast radius at 1–5%
+of adhesions, so it is not worth a re-run of its own.
+
+**`project_folder_fall_2025/images/` has two empty genotype folders**
+(`genotype_1`, `genotype_2`), scanned on every run.
+
+**`misc/` is empty.** The supporting records are in `docs/`. Several references
+to `misc/dECM mice_all.xlsx` were stale and are corrected. The mouse table
+covers all 13 CF mice and **none** of the 4 CM mice (1819, 1820, 1914, 1915),
+so `project_folder_fall_2025` cannot be given a `metadata.csv` from it.
+
+**`.claude/CLAUDE.md` is still gitignored** (`/.claude`), so the project
+instructions — which document the dox inversion and the statistical unit — exist
+only on this machine. `docs/` was fixed on 2026-08-27; this was not, because the
+same directory holds `settings.local.json`, which should stay out. A scoped
+negation would work.
