@@ -379,9 +379,33 @@ class PixelClassifier:
                 f"Expected (H, W, 3) annotation array, got shape {arr.shape}")
         self._annotations[str(path_key)] = arr
 
-    def get_annotations(self, path_key):
-        """Returns the stored (H, W, 3) uint8 annotation array, or None."""
-        return self._annotations.get(str(path_key))
+    def get_annotations(self, path_key, expected_shape=None):
+        """Returns the stored (H, W, 3) uint8 annotation array, or None.
+
+        Parameters
+        ----------
+        expected_shape : (H, W) or None
+            When given, a stored array whose height/width disagree is treated
+            as absent and ``None`` is returned, with a message.
+
+        Annotations are keyed by absolute path and travel inside the .pkl, so
+        a model trained on one machine or dataset can carry a key that matches
+        a *different* image here -- the two datasets are 1022x1022 and
+        1024x1024. Handing back a mis-sized array put the caller's layers out
+        of step with its image, which surfaced as a broadcast error deep in
+        the annotation-collection path rather than as a message about
+        annotations.
+        """
+        arr = self._annotations.get(str(path_key))
+        if arr is None or expected_shape is None:
+            return arr
+        if tuple(arr.shape[:2]) != tuple(expected_shape):
+            print(f"[classifier] stored annotations for {path_key} are "
+                  f"{arr.shape[:2]}, but this image is {tuple(expected_shape)} "
+                  f"— ignoring them. They were painted on a different image; "
+                  f"nothing has been deleted.")
+            return None
+        return arr
 
     def annotation_keys(self):
         return list(self._annotations.keys())

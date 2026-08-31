@@ -47,6 +47,10 @@ class SegmentTab(QWidget):
         self._model_path = None
         self._annotation_layers = {}   # 'ecm' -> napari Labels layer
         self._prediction_layers = {}   # 'ecm' -> napari Labels layer
+        # (H, W) the annotation/prediction layers were last built at. The two
+        # datasets differ (1022 vs 1024), so "the shape of whichever layer
+        # happens to be first" is not a safe stand-in for the image shape.
+        self._layer_shape = None
         self._current_file_key = None
         self._training = False
         # Review session state
@@ -233,9 +237,60 @@ class SegmentTab(QWidget):
                 self.file_combo.addItem(f.name, str(f))
 
     def set_project_dir(self, path):
+        # Save first: the annotations belong to the file that is still loaded.
+        self._save_current_annotations()
         self._project_dir = path
         self._raw_dir = path / 'images'
+        # Drop the outgoing project's layers and forget which file was loaded.
+        # Without this the previous project's annotation layers stay in the
+        # viewer while a new image of a different size is loaded on top of
+        # them -- the two datasets are 1022x1022 and 1024x1024.
+        self._drop_layer_sets()
+        self._current_file_key = None
+        self._swap_classifier_for_project()
         self._refresh_file_list()
+
+    def _swap_classifier_for_project(self):
+        """Point the classifier at the new project, or clear it.
+
+        The model was previously carried across a project switch untouched, so
+        after Browse the *other* project's classifier stayed loaded and would
+        predict on these images -- at the wrong pixel size, on features it was
+        never fitted to, with no indication anything was wrong. A model belongs
+        to a project; it does not follow the user between them.
+        """
+        prev = self._model_path
+        unsaved = (prev is None and (self.classifier.is_trained
+                                     or self.classifier.annotation_keys()))
+        if unsaved:
+            msg = ("Switching project: the classifier in memory was never "
+                   "saved, so its annotations are being discarded. Save the "
+                   "model before switching if you want to keep them.")
+            print(f"[segment] {msg}")
+            warnings.warn(msg)
+
+        candidate = self._project_dir / 'classifier.pkl'
+        self.classifier = PixelClassifier(
+            pixel_size_um=self.fret_tab.get_pixel_size_um())
+        self._model_path = None
+        if candidate.exists():
+            try:
+                self.classifier = PixelClassifier.load(str(candidate))
+                self._model_path = str(candidate)
+                self.fret_tab.pixel_size_spin.setValue(
+                    self.classifier.pixel_size_um)
+                self.viewer.status = f"Loaded {candidate.name} for this project"
+            except (ValueError, OSError) as e:
+                # A stale _VERSION lands here: say so rather than silently
+                # falling back to a model from the wrong project.
+                print(f"[segment] {candidate} not loaded: {e}")
+                self.viewer.status = f"{candidate.name} not loaded: {e}"
+        self.model_path_label.setText(
+            Path(self._model_path).name if self._model_path else "none")
+        trained = sorted(self.classifier.trained_classes)
+        self.train_status_label.setText(
+            f"Loaded: {', '.join(trained) or 'none'} "
+            f"({len(self.classifier.annotation_keys())} image(s))")
 
     def _on_pixel_size_changed(self, old_value, new_value):
         """Peg the classifier's feature scale and the area/radius defaults
@@ -300,6 +355,16 @@ class SegmentTab(QWidget):
     # Layer management helpers
     # ------------------------------------------------------------------
 
+    def _drop_layer_sets(self):
+        """Remove the annotation and prediction layers and forget them."""
+        for layer in (list(self._annotation_layers.values())
+                      + list(self._prediction_layers.values())):
+            if layer.name in self.viewer.layers:
+                self.viewer.layers.remove(layer.name)
+        self._annotation_layers = {}
+        self._prediction_layers = {}
+        self._layer_shape = None
+
     def _create_all_layers(self, H, W, saved_ann=None):
         """
         Create or update all annotation + prediction layers.
@@ -307,29 +372,47 @@ class SegmentTab(QWidget):
         Parameters
         ----------
         H, W : int
-        saved_ann : (H, W, 4) uint8 or None
+        saved_ann : (H, W, 3) uint8 or None
+            Ignored, with a message, if its height/width are not (H, W).
         """
+        if saved_ann is not None and tuple(saved_ann.shape[:2]) != (H, W):
+            print(f"[segment] stored annotations are {saved_ann.shape[:2]} but "
+                  f"this image is {(H, W)} — starting blank for this file.")
+            saved_ann = None
+
+        # A new image of a different size gets brand-new layers rather than a
+        # reshape of the existing ones. Reassigning .data across a shape change
+        # asks napari to rebuild the layer's textures in place; the dicts below
+        # are then updated one key at a time, so anything that raises part-way
+        # leaves ECM pointing at the new shape and Cell at the old one -- which
+        # is the state the reported ValueError was collected from (§18b).
+        if self._layer_shape is not None and self._layer_shape != (H, W):
+            self._drop_layer_sets()
+        # Built into locals and published together, so a failure part-way
+        # cannot leave the two dicts describing different image sizes.
+        preds, annots = {}, {}
+
         # Prediction layers (bottom, less opaque)
         for name in ['ecm', 'cell', 'adhesion']:
-            layer_name = _PREDICT_LAYERS[name]
-            data = np.zeros((H, W), dtype=np.int32)
-            layer = _ensure_labels_layer(
-                self.viewer, layer_name, data,
+            preds[name] = _ensure_labels_layer(
+                self.viewer, _PREDICT_LAYERS[name],
+                np.zeros((H, W), dtype=np.int32),
                 color=_PREDICT_COLORS[name], opacity=0.3)
-            self._prediction_layers[name] = layer
 
         # Annotation layers (top, more opaque)
         # Label 1 = positive (class color), label 2 = negative (red)
         for ch_idx, key in enumerate(['ecm', 'cell', 'adhesion']):
-            layer_name = _ANNOT_LAYERS[key]
             if saved_ann is not None:
                 data = saved_ann[:, :, ch_idx].astype(np.int32)
             else:
                 data = np.zeros((H, W), dtype=np.int32)
-            layer = _ensure_labels_layer(
-                self.viewer, layer_name, data,
+            annots[key] = _ensure_labels_layer(
+                self.viewer, _ANNOT_LAYERS[key], data,
                 color=_ANNOT_COLORS[key], color2=_ANNOT_NEG_COLOR, opacity=0.6)
-            self._annotation_layers[key] = layer
+
+        self._prediction_layers = preds
+        self._annotation_layers = annots
+        self._layer_shape = (H, W)
 
         self._connect_paint_events()
 
@@ -362,13 +445,26 @@ class SegmentTab(QWidget):
         layers = self._annotation_layers
         if not layers:
             return None
-        sample = next(iter(layers.values()))
-        H, W = sample.data.shape
+        # Prefer the shape the layers were built at. Taking it from an
+        # arbitrary layer assumes all three agree, and when one is stale --
+        # a layer left over from an image of the other size -- that assumption
+        # raised a broadcast error here instead of reporting the real problem.
+        shape = self._layer_shape
+        if shape is None:
+            shape = tuple(next(iter(layers.values())).data.shape)
+        H, W = shape
         out = np.zeros((H, W, 3), dtype=np.uint8)
         for ch_idx, key in enumerate(['ecm', 'cell', 'adhesion']):
             layer = layers.get(key)
-            if layer is not None:
-                out[:, :, ch_idx] = layer.data.astype(np.uint8)
+            if layer is None:
+                continue
+            data = np.asarray(layer.data)
+            if data.shape != (H, W):
+                print(f"[segment] annotation layer '{_ANNOT_LAYERS[key]}' is "
+                      f"{data.shape}, expected {(H, W)} — skipping it. Reload "
+                      f"the image to rebuild the annotation layers.")
+                continue
+            out[:, :, ch_idx] = data.astype(np.uint8)
         return out
 
     def _save_current_annotations(self):
@@ -421,7 +517,8 @@ class SegmentTab(QWidget):
                 colormap='magma', blending='additive', visible=True)
 
         H, W = self.state.projected['collagen'].shape
-        saved_ann = (self.classifier.get_annotations(self._current_file_key)
+        saved_ann = (self.classifier.get_annotations(self._current_file_key,
+                                                     expected_shape=(H, W))
                      if self._current_file_key else None)
         self._create_all_layers(H, W, saved_ann=saved_ann)
 
@@ -539,7 +636,8 @@ class SegmentTab(QWidget):
 
                 # Annotation + prediction layers
                 _, _, H, W = stack.shape
-                saved_ann = self.classifier.get_annotations(new_key)
+                saved_ann = self.classifier.get_annotations(
+                    new_key, expected_shape=(H, W))
                 self._create_all_layers(H, W, saved_ann=saved_ann)
 
                 # Show predictions if classifier is trained
@@ -698,7 +796,8 @@ class SegmentTab(QWidget):
                     colormap='blue', blending='additive', visible=True)
 
             # Restore or create annotation + prediction layers
-            saved_ann = classifier.get_annotations(new_key)
+            saved_ann = classifier.get_annotations(new_key,
+                                                   expected_shape=(H, W))
             self._create_all_layers(H, W, saved_ann=saved_ann)
 
             # Show predictions if trained
