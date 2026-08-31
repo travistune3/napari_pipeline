@@ -14,6 +14,7 @@
 | **Secondary dataset** | `project_folder_fall_2025` — cardiomyocyte CDM, 41 images, 4 mice, 10–30 Z slices. Re-run under v15 on 2026-08-10; see §11 |
 | **Supporting records** | `docs/dECM mice_all.xlsx` (mouse table — covers all 13 CF mice and **none** of the 4 CM mice), `docs/READ ME for folder 251014.docx` (acquisition notes). Both gitignored |
 | **Scope** | FRET math, projection, segmentation, per-object metrics, batch I/O, and the statistical treatment in the Analysis tab |
+| **Forward-looking sections** | **§18 is a plan, not a record.** Everything else in this file reports something measured; §18 proposes a capability that does not exist and states what would have to be measured first |
 
 **Reading the file references.** The fixes were applied together with a
 reorganization: the 2,900-line `pipeline.py` monolith became the
@@ -722,6 +723,7 @@ Locations are current-tree (`6d89849`).
 | P30 | **Scale `min_arm_skel` by `pixel_size_um`.** Real, but §15 bounds its effect at 1–5% of adhesions — bundle it with the next re-run rather than doing it alone, since adopting it invalidates existing outputs | `segmentation.py:342` |
 | P31 | **Make `ui/stats.py` importable without Qt** by deferring `from .app import main` inside a wrapper (§17) | `ui/__init__.py:10` |
 | P32 | **`--steps` for partial re-runs**, as `batch.py --steps` does in the sibling 3D pipeline: re-measuring should not require re-predicting. Restructuring of `run_batch`, not an afternoon | `batch.py:462` |
+| P34 | **Sarcomere / myofibril analysis for CM — new capability, not a fix.** Goal and method in **§18**; the nine diagnostics were run and are in **§19**. D1–D3 pass, so it is reachable: sarcomere length is **1.84 µm**, depth-invariant, actinin-specific. Blocked on D6 (needs human annotation) and on D9's clover specificity; the chain must be rescoped, since chain-derived length is circular (D5) | new module `sarcomere.py` |
 | P33 | **Reliability as a first-class column.** The between-mouse variance share was computed for §12's retirement but never surfaced; it is what separates "large effect" from "large effect that is entirely within-mouse" | `ui/analysis_tab.py` |
 
 ---
@@ -843,7 +845,7 @@ print(stats.spearmanr(ecm['z'], ecm['ecm_area']))     # rho=+0.797  p=2.8e-18 (b
 
 ## 6. Regression tests
 
-`tests/` — **97 tests**, ~4 seconds, no image data, no classifier, no Qt. Run
+`tests/` — **107 tests**, ~4 seconds, no image data, no classifier, no Qt. Run
 with `pytest`. Everything is built from synthetic arrays in-process, so the
 suite outlives any particular dataset. All 97 pass as of 2026-08-27.
 
@@ -854,6 +856,7 @@ suite outlives any particular dataset. All 97 pass as of 2026-08-27.
 | `test_projection.py` | F1, P3 — duplicating every slice must not change the projection. This is the permanent guard on the depth artifact |
 | `test_identity.py` | F5, F7, P16 — both filename layouts parse, the patterns do not cross-match, `'unknown'` stays visible, and pixel size is read from image metadata |
 | `test_metrics.py` | P14, P15, P16, §12 — unit conversions, every registry entry resolving to a real column, the aspect-ratio gate (ported from `alignment_angle` to `ecm_angle_deviation` when the former was deleted), the 7-channel order, and the §12 **deletion contract**: the fifteen metrics stay gone, no registry entry points at a deleted column, and `skan` does not come back. The dilation experiment that condemned the skeleton metrics lives here too — it computes the skeleton locally, so it survived the deletion and is the executable form of §12's argument |
+| `test_annotation_shapes.py` | §18b — the 1022/1024 annotation-shape crash: `expected_shape` refuses a mis-sized stored array without deleting it, and `_collect_annotations_2d` skips a stale layer instead of raising |
 | `test_provenance.py` | F8 — the recorded identity round-trips, the model fingerprint tracks content rather than path, and each staleness case (older commit, stale classifier version, retrained model, missing `batch_params.json`) produces a note. Also asserts a *fresh* output produces no WARN: a warning that fires always stops being read |
 
 **It found a bug on the first run.** `read_pixel_size_um` accepted any
@@ -1599,3 +1602,1237 @@ instructions — which document the dox inversion and the statistical unit — e
 only on this machine. `docs/` was fixed on 2026-08-27; this was not, because the
 same directory holds `settings.local.json`, which should stay out. A scoped
 negation would work.
+
+---
+
+## 18. Desired capability — sarcomere and myofibril analysis on the CM dataset
+
+**Sources.** The three PDFs live outside the repository, in
+`D:\OneDrive - UW\Davis Lab\papers\` (`ozac016.pdf`,
+`ajpcell.00032.2012.pdf`, `samarel-2005-...pdf`). They are not tracked here —
+`docs/` carries the reasoning, not the literature.
+
+**Status: not built. The diagnostics below were run on 2026-08-27 — see §19,
+which corrects two of this section's predictions.**
+
+**Original status note:** This section is a goal, a proposed method, and the
+diagnostics that decide whether the method is applicable to this data.** Nothing
+here has been measured yet; every number below is either read out of a paper or
+derived arithmetically from `params.json` and the TIFF headers. Written
+2026-08-27.
+
+### 18.1 The goal
+
+For `project_folder_fall_2025` (CM), from the α-actinin channel:
+
+1. **Segment z-lines** — a binary mask of α-actinin-positive z-disks, separated
+   from diffuse cytoplasmic and out-of-focus actinin signal.
+2. **Chain them into individual myofibrils** — group z-lines into ordered
+   sequences, each sequence being one myofibril, rather than reporting a bulk
+   per-cell striation statistic.
+3. **Report sarcomere length per link in the chain** — the spacing between
+   consecutive z-lines within a myofibril, so the output is a distribution of
+   individual sarcomere lengths with myofibril identity attached, plus
+   per-myofibril length, straightness and sarcomere count.
+
+The per-link chain is the point. A per-cell mean sarcomere length is a much
+easier measurement and several tools already do it; what it cannot express is
+sarcomere-length *heterogeneity along a single myofibril*, which is where a
+contractile phenotype would show up.
+
+**Why it belongs in this pipeline.** The CM dataset already carries a genuine
+α-actinin channel (4) that is currently used only as a random-forest feature for
+cell segmentation, and the pipeline already measures vinculin load in focal
+adhesions on the same cells. Samarel's review (2005, `AJP Heart Circ Physiol`
+**289**: H2291, "Costameres, focal adhesions, and cardiomyocyte
+mechanotransduction") is the
+argument for pairing the two: costameres couple the z-disk to the sarcolemma and
+to the focal-adhesion machinery, so sarcomeric organisation and the FA tension
+readout are two measurements of one mechanical system. That is the analysis this
+capability makes possible; it is not itself a method reference and contributes
+no algorithm.
+
+### 18.2 Method — Cao et al. as the spine
+
+Cao et al., *Microscopy and Microanalysis* **29**,
+254 (2023), "Automated Sarcomere Structure Analysis for Studying Cardiotoxicity
+in hPSC-Derived Cardiomyocytes". This does exactly the three steps above, and it
+does them on hPSC-CMs, which the paper is explicit about being **immature and
+poorly aligned compared with native CMs**. That is the same regime as this data
+and is the main reason it is the spine rather than the alternative (§18.3).
+
+**Stage 1 — z-line segmentation.**
+
+| step | Cao's setting | at CM's 0.18 µm/px, 1024×1024 |
+|---|---|---|
+| background subtraction | ImageJ rolling ball, radius 50 | see §18.3 — replace or keep, decided by D1 |
+| contrast enhancement | 0.3% saturated pixels | as published |
+| 2D-FFT bandpass, annulus radius `N / (R · SL)` | `N`=2048, `R`=5.6 px/µm, SL 1.2–2.0 µm → radius **180–300** | `N`=**1024** (image is exactly 1024²), `R`=**5.556** px/µm, SL 1.6–2.2 µm → radius **84–115** |
+| bandpass smoothing | 3× with a 3×3 percentile filter | as published |
+| inverse FFT, then a **fixed** threshold | 21 on an 8-bit image, calibrated once over 100 varied images | must be re-calibrated — D6 |
+
+Cao states plainly that adaptive thresholding is unreliable here because its
+assumptions are not met across conditions, and that a hard threshold calibrated
+once was more consistent. That is a defensible choice but it is a *tuning
+constant that decides the answer*, so it needs the same treatment §12 gave the
+skeleton metrics: measure how much the output moves across plausible values
+before trusting any of it (D5).
+
+**The band is the one parameter that must change.** Cao tuned 1.2–2.0 µm for
+immature hPSC-CMs. Adult mouse CM is ~1.8–2.2 µm. Which of those regimes this
+data is in is **not currently known** and is the first thing to establish (D2) —
+everything downstream is conditional on it.
+
+**Stage 2 — rule-based myofibril tracing.** Five assumptions: sarcomeres are
+bounded by two z-lines; sarcomere length lies in a narrow band; the two z-lines
+are parallel; myofibrils are relatively straight; z-lines are perpendicular to
+the myofibril. Operationally:
+
+| step | Cao | at 0.18 µm/px |
+|---|---|---|
+| break touching z-lines | opening, 3×3 cross | as published |
+| per-object features | centroid (first moment) + skeleton orientation from a least-squares line | as published |
+| "round" z-lines — orientation unusable | skeleton < 0.71 µm = 4 px | 3.9 px |
+| max connections per z-line | 2 | 2 |
+| centroid spacing gate | 1.25–2.32 µm = 7–13 px | 6.9–12.9 px |
+| z-line orientation difference | ≤ 30° | as published |
+| resulting fibril bend angle | > 135° (straightest wins among candidates) | as published |
+| crowded-region detection | disk kernel radius 1.5·SL = 15.5 px, > 7 centroids, then dilate by the same disk | ~15.4 px at SL 1.85 µm |
+| extra rule inside crowded regions | fibril direction 45–135° to z-line orientation | as published |
+| endpoint joins | ≤ 2.5 µm = 14 px, both angles > 120°, sum < 360° | 13.9 px |
+
+**Cao's pixel constants transfer almost 1:1** — their 5.6 px/µm against CM's
+5.556 px/µm is a 0.8% difference. That is a coincidence of two microscopes, not
+a property of the method: **scale every one of them by `pixel_size_um`
+anyway**. `segmentation.py` already has `scale_px_linear` / `scale_px_area` and
+§15/§17 record `min_arm_skel = 10` as the standing example of what an unscaled
+constant costs. A new module should not repeat it.
+
+Note the whole chain is built from **relative** geometry — orientation
+*differences* between z-lines, *bend* angles between successive sarcomeres, and
+an *isotropic* frequency annulus. Nothing in it references a global image
+direction. That is what makes it survive misalignment, and it is the property
+§18.3 turns on.
+
+### 18.3 Peterson et al. — why it is demoted to a local cross-check
+
+Peterson, Kalda & Vendelin,
+*Am J Physiol Cell Physiol* (2012), "Real-time Determination of Sarcomere Length
+of a Single Cardiomyocyte during Contraction". It returns **one mean sarcomere
+length per ROI**, not a chain, so it cannot deliver the goal in §18.1 on its own.
+Its real contribution is a sharper estimator: ACF- and FFT-peak-based period
+estimates are systematically biased by the mismatch of signal at opposing ROI
+boundaries — the estimate is modulated by up to ±2–2.5% and the bias produces
+spurious plateaus in a time series — while their `F_E` least-squares
+shifted-copy similarity measure is exact for a finite periodic signal. Two
+components looked directly reusable:
+
+- **The detrend preprocessor** — blur with a kernel of half-width ≈ SL/10, then
+  extract the oscillatory part through local maxima, discarding the slowly
+  varying background. Built to survive uneven illumination, nuclei, and carbon
+  fibres in the ROI.
+- **The orientation correction** — cutting a `P`-periodic lattice at angle α
+  yields `P / cos(α − α₀)`, so a misaligned ROI **always overestimates**;
+  sweeping α recovers both the true `P` and the lattice orientation α₀.
+
+> #### ⚠ Both of these assume a single, globally aligned striation lattice, and this data does not have one
+>
+> Peterson's cardiomyocyte is an isolated adult rat myocyte held straight
+> between two carbon fibres, imaged so that "the sarcomeres are aligned along
+> the image lines", with the ROI deliberately placed where the striation pattern
+> is uniform and away from the attachment points. Under those conditions they
+> measure a **single** optimal orientation per image (α₀ = −4.72°, correction
+> factor 0.997) and report the pattern as homogeneous across the whole cell.
+>
+> The CM cells here are cultured on a decellularized matrix, not stretched
+> between fibres. Myofibrils run at many orientations within one cell, curve,
+> and cross. Both components break on that, and they break in different ways:
+>
+> - **The detrend algorithm is line-oriented.** It decomposes each *image row*
+>   into an oscillatory and a slowly varying part, which presumes a row is a
+>   cut along the striation direction. A row crossing several myofibrils at
+>   several angles carries a superposition of apparent periods — each one
+>   stretched by its own `1/cos` factor — plus the gaps between them. What it
+>   extracts there is not "the oscillatory part of one signal".
+> - **The orientation correction has no unique answer.** Minimising the estimate
+>   over α assumes one α₀ exists. With a mixture of orientations the minimum is
+>   pulled toward whichever domain dominates the ROI, and because misalignment
+>   only ever biases *upward*, every non-dominant domain contributes an
+>   inflated period. The mixture therefore biases the mean sarcomere length
+>   **high**, silently, with no diagnostic that the correction failed.
+>
+> This is not a criticism of the paper — it is a method for a preparation where
+> alignment is guaranteed by the experiment. It is a statement that the
+> preparation is different here, and that the two components cannot be lifted
+> across as written.
+
+**What survives, and how.** The estimator is still the better estimator; only
+its *scope* has to shrink from the image to a patch. Restricted to a small ROI
+that contains one coherent myofibril domain, Peterson's assumptions hold again.
+So:
+
+- Find local orientation and **coherence** with a structure tensor, not with an
+  α-sweep. The repo already has this machinery — §12 added `ECM Coherence`,
+  `ECM Orientation Dispersion` and `Adhesion–Matrix Angle Deviation` on exactly
+  that basis, for exactly the reason that a relative, field-derived direction
+  survives where a global one does not.
+- Apply the periodicity estimator **only** where coherence exceeds a threshold
+  and the patch is large enough to contain several sarcomeres, taking α₀ from
+  the tensor rather than by sweeping.
+- Use the result as an **independent second instrument** on per-cell median
+  sarcomere length, never as the primary output. A chain-derived median and a
+  patch-periodogram median that disagree is a real failure signal; §13 is the
+  precedent for how much two instruments on one quantity are worth.
+
+Their `F_E` measure is worth using over an FFT peak wherever the patch is small
+— which it will be — since the boundary bias they document is largest exactly
+when few periods fit in the ROI. And their observation that a typical sarcomere
+is only 4–5 px at 0.411 µm/px is a reminder that CM's ~10.3 px per sarcomere at
+0.18 µm/px is a comparatively comfortable regime.
+
+### 18.4 Diagnostics — what to measure before building anything
+
+Ordered so that the cheapest, most decisive tests come first. **D1–D3 are gates:
+if any of them fails, the capability as specified is not reachable on this data
+and the right response is to say so, not to tune.** Each states what a given
+result means, in the idiom of §13 — the reading is fixed before the measurement.
+
+#### D1 — Is the striation resolvable in the projection at all? *(gate)*
+
+Radial power spectrum of the projected actinin channel, restricted to pixels
+inside cell masks, against a fitted `1/f` background. Look for a peak in the
+1.2–2.4 µm band. Repeat for four inputs: the current **mean-Z** projection, a
+**max-Z** projection, the **single sharpest slice**, and a **sharpness-trimmed
+sub-stack** (`z_sharpness_trim`, P24).
+
+- Peak present and prominent in some variant → proceed with that variant.
+- No peak in any variant → z-lines are not resolved; stop.
+
+**This is the diagnostic most likely to force a change.** P3 made projection a
+**mean** over Z, which is correct for the RF features and is why CM is
+depth-invariant (§13) — but a myofibril is not planar across 10–30 slices
+(3.0–8.9 µm physical depth, §17), and averaging across depth is precisely the
+operation that attenuates a periodic pattern. Sarcomere detection probably needs
+its own projection of the actinin channel.
+
+> **Do not change the shared actinin projection to get it.** That invalidates
+> the classifier — `PixelClassifier._VERSION` → 16, full retrain, re-run — for
+> no benefit to any existing metric. A sarcomere-specific projection must be a
+> separate code path reading the same raw stack. §7 and §10 are the record of
+> what a projection change costs.
+
+#### D2 — What is the sarcomere length, and whose actinin is it? *(gate)*
+
+The band in §18.2 is assumed, not measured, and Cao's value and the adult-mouse
+value differ by ~40%. Take the dominant period per high-coherence patch (D3) and
+histogram it across images and mice.
+
+- Unimodal peak in 1.6–2.2 µm → adult-CM regime, band as tabulated.
+- Unimodal peak near 1.6–1.8 µm → immature regime, use Cao's band as published.
+- No dominant period, or a mouse-dependent one → the band cannot be fixed a
+  priori and the whole bandpass approach is on sand.
+
+Settle alongside this **which cells carry the α-actinin signal** in the CM
+project — the reporter line plated on the decellularized matrix, or the original
+cardiomyocytes. `docs/READ ME for folder 251014.docx` describes the CF
+acquisition; the CM equivalent is not in `docs/`. This is a question for the
+acquisition record, not for the pixels.
+
+#### D3 — How misaligned is this data, actually? *(gate, and it sizes §18.3)*
+
+Per-cell structure-tensor coherence and orientation dispersion on the actinin
+projection, plus the size distribution of connected high-coherence domains.
+Report the fraction of cell area sitting in a coherent domain large enough to
+hold ≥ 4 sarcomeres.
+
+- Large coherent domains over most of the cell area → Peterson's estimator is
+  usable patch-wise as §18.3 describes, and Cao's "crowded region" rules matter
+  less.
+- Small, fragmented domains → the patch cross-check is weak and the chain
+  stands alone; weight D7 accordingly.
+- No coherence anywhere → there is no myofibril to trace and the goal is not
+  reachable on this data.
+
+This is the measurement behind the alignment claim in §18.3, which is currently
+an inference from the preparation rather than a number.
+
+#### D4 — How much does actinin saturation intrude on the z-lines?
+
+§11 measured actinin at 65535 in **41/41** CM images, up to 0.7715% of pixels.
+Position of a z-line survives clipping; z-line *shape* does not, and Cao's
+skeleton-orientation, ≤30° and >135° rules are all shape-derived. Measure the
+saturated fraction **within detected z-line objects** rather than image-wide,
+and check whether the "round" (orientation-unusable) fraction tracks it.
+
+#### D5 — Does the answer depend on the tuning constants?
+
+Sweep the bandpass bounds and the hard threshold across plausible ranges and
+report how much the z-line count, median sarcomere length, and myofibril count
+move. §12 is the standing lesson: a metric that tracks its own tuning parameter
+is reporting the parameter. **Success is a plateau** — a region where the output
+is insensitive — and the operating point should sit in the middle of it. No
+plateau means no defensible setting.
+
+#### D6 — Manual annotation and threshold calibration
+
+Cao calibrated their threshold on 100 images and validated against two
+independent annotators with an F-score, having found that annotators disagree
+on z-line *extent* but agree on z-line *location*. There is no way around a
+small version of this: crop N ROIs spanning the conditions, annotate, sweep the
+threshold, report precision/recall/F. Without it there is no evidence the mask
+is right, only that it looks right.
+
+Match Cao's scoring convention — an ROI counts as a true positive if it is
+partially annotated — and score **location, not extent**, for the reason they
+give.
+
+#### D7 — Do the two instruments agree?
+
+Per cell, compare the chain-derived median sarcomere length (Cao) against the
+patch-periodogram median (Peterson, restricted per §18.3). Report the
+per-cell difference distribution and its correlation with coherence.
+
+- Agreement, with the residual shrinking as coherence rises → both instruments
+  are measuring the same thing and the disagreement is the mixture bias §18.3
+  predicts.
+- Systematic offset independent of coherence → at least one is wrong; the
+  patch estimate biasing **high** is the predicted failure and points at
+  orientation mixing.
+- No relationship → neither is measuring sarcomere length.
+
+#### D8 — Depth invariance
+
+Repeat §13's experiment on this output: truncate all 41 CM stacks to the same 10
+centre slices, re-project, re-detect, and compare sarcomere length against the
+full-stack value.
+
+The reading here is **stricter than it was for the ECM mask**. §13 concluded
+that ECM fraction may legitimately track stack depth because depth is a proxy
+for how much material is there. Sarcomere length has no such excuse: it is a
+physical length and must be invariant to how many slices were acquired. A
+sarcomere length that moves with truncation is an artifact, full stop.
+
+#### D9 — Negative controls
+
+Run the completed detector on inputs that contain no sarcomeres: the CM
+**collagen** channel, and CF images (whose channel 4 is sensitized emission and
+which have no actinin at all — `fret.warn_channel_collisions` and the CF channel
+map both establish this).
+
+A bandpass filter followed by a hard threshold will return *something* on any
+textured input. If that something chains into plausible myofibrils, the
+instrument is manufacturing structure — the same class of defect as the
+skeleton metrics in §12, where medial-axis topology returned confident numbers
+for a near-confluent mask. **This is the check that separates a detector from a
+pattern-matcher, and it should be run before any biological interpretation.**
+
+### 18.5 Shape of the implementation, when the diagnostics permit
+
+- **New module `napari_pipeline/sarcomere.py`**, beside `analysis.py`, Qt-free,
+  taking a projected actinin image plus a cell label image and returning
+  per-sarcomere and per-myofibril frames. `ui/` may import it; it imports no
+  `ui/`. *Built 2026-08-28, but **exploratory**: `batch.py` does not call it,
+  `METRIC_REGISTRY` does not reference it, and it writes no CSV column. Its
+  module docstring carries §19's three constraints — spectral length not chain
+  length, absolute not percentile threshold, incomplete specificity — so they
+  travel with the code rather than only with this file.*
+- **Its own projection path** for the actinin channel (D1), reading the raw
+  stack, leaving `project_channels` and the classifier untouched.
+- **Outputs as new files** — `<genotype>_sarcomere.tiff`, `sarcomeres.csv`,
+  `myofibrils.csv` — **not** new planes on the 7-channel array. §12 records that
+  changing that array's width invalidates every `*_segmented.tiff` on disk, and
+  channel 2 was kept for exactly that reason.
+- **Registry entries gated by a new `depends_on: 'actinin'` key**, mirroring the
+  existing `'ecm_mask'` / `'ecm_channel'` machinery in `METRIC_META`, so
+  sarcomere metrics never appear for a CF project.
+- **Regression tests before real data**: synthetic striation fields of known
+  period, known orientation, and known orientation *mixtures* — the last being
+  the direct executable form of §18.3's argument, in the way
+  `test_metrics.py`'s dilation experiment is the executable form of §12's.
+
+### 18.6 What this cannot deliver, and should say so up front
+
+CM has **4 mice** (1819, 1820, 1914, 1915), two genotype folders (`I61Q`, `WT`),
+41 images, and **no constructible `metadata.csv`** — `docs/dECM mice_all.xlsx`
+covers none of these four (§17). At n = 2 v 2 the minimum achievable two-sided
+Mann-Whitney p is 0.333; O7's ceiling on CF (0.057) is generous by comparison.
+
+§12's whole argument was that the metric family should **shrink**, because under
+BH across the family every added metric costs power. Sarcomere metrics on CM can
+be honest descriptive and QC output, and they can support a within-cell
+heterogeneity analysis where the unit is the myofibril rather than the mouse.
+**They cannot support a powered genotype contrast on this dataset.** Stating
+that before the work starts is cheaper than discovering it in the ranking table.
+
+---
+
+## 18b. Annotation-shape crash — found and fixed 2026-08-28
+
+Reported from a live session:
+
+```
+ValueError: could not broadcast input array from shape (1022,1022)
+            into shape (1024,1024)
+  segment_tab.py:371 in _collect_annotations_2d
+```
+
+The two datasets are **1022×1022 (CF)** and **1024×1024 (CM)**, so any path that
+lets one project's arrays reach the other's image ends here. Two defects made
+that reachable, and a third turned it into a broadcast error rather than a
+message about annotations.
+
+| # | defect | location | fix |
+|---|---|---|---|
+| 0 | **The classifier followed the user across the project switch**, so the other project's model stayed loaded and would predict at the wrong pixel size on features it was never fitted to | `ui/segment_tab.py:235` | swaps to `<project>/classifier.pkl`, or resets to untrained; warns if unsaved annotations are discarded |
+| 1 | **`set_project_dir` reset nothing.** Switching project via Browse left `_current_file_key`, the annotation layers and the prediction layers pointing at the outgoing project, so the previous dataset's layers were still in the viewer when an image of the other size was loaded | `ui/segment_tab.py:235` | saves the current annotations, then removes those layers and clears the key |
+| 2 | **`get_annotations` returned a stored array with no shape check.** Annotations live inside the `.pkl` keyed by absolute path and travel with the model (§5.3), so a key can match a differently-sized image | `pixel_classifier.py` | takes an optional `expected_shape`; a mis-sized array is reported and treated as absent. **Non-destructive** — the array stays stored for the image it does belong to |
+| 3 | **`_collect_annotations_2d` took its output shape from whichever layer came first** and assumed the other two matched. When one was stale, numpy raised from inside the loop | `ui/segment_tab.py:371` | builds at the shape the layers were created at (`_layer_shape`, recorded by `_create_all_layers`) and skips — with a message naming the layer and both shapes — any layer that disagrees |
+
+`_create_all_layers` also validates `saved_ann` against `(H, W)` before using
+it, and its docstring said `(H, W, 4)` for a `(H, W, 3)` array — the same
+error A6 fixed elsewhere.
+
+**Confirmed by the user, and it was worse than the crash.** The sequence was
+*load an image, Browse to the other project, load another*. That makes defect 1
+the route, and it exposed a second consequence the crash had been hiding:
+**the classifier was carried across the switch untouched.** After Browse the
+outgoing project's model was still in memory and would have predicted on the
+new project's images — at the wrong pixel size, on features it was never fitted
+to, silently. A crash is recoverable; that is not. `set_project_dir` now swaps
+the model with the project: it loads `<project>/classifier.pkl` when present
+(syncing the FRET tab's pixel size to it, as `_on_load_model` already did) and
+otherwise resets to an untrained classifier, warning first if the outgoing
+model held annotations that were never saved. A model belongs to a project; it
+does not follow the user between them.
+
+**Why the three layers ended up at different sizes.** `_create_all_layers` used
+to reassign `.data` on the existing layers and update its two dicts one key at a
+time. Reassigning across a shape change asks napari to rebuild the layer's
+textures in place, and anything that raises part-way through leaves ECM at the
+new shape and Cell at the old — exactly the state the reported `ValueError` was
+collected from. Layers are now **rebuilt** rather than reshaped when the size
+changes, and the dicts are published together at the end, so a partial failure
+cannot produce a split state. The precise exception inside napari was not
+captured, and is not needed: the split state is no longer reachable.
+
+`tests/test_annotation_shapes.py` — 10 tests: the reported crash reproduced
+against the real `_collect_annotations_2d` (asserting the stale channel is
+skipped rather than merged), a mis-sized stored array refused without being
+deleted, and the size change driven through the real `_create_all_layers` with
+layer creation stubbed, asserting every layer moves together. The ones needing
+Qt `importorskip` it, so the suite stays runnable without Qt (§6).
+
+*Not verified here:* the GUI half could not be exercised end to end on this
+machine — napari cannot build label textures without a GL context, so
+`add_labels` fails under offscreen Qt. What was checked against the real
+project folders is that the switch leaves no layers behind and loads the right
+model (CF 0.2167 µm/px → CM 0.18). The layer rebuild is covered by the tests
+above, with creation stubbed.
+
+---
+
+## 19. §18's diagnostics, run — 2026-08-27
+
+All nine were run the day §18 was written. Scripts and result CSVs are in
+`docs/snippets/sarcomere_diagnostics/`; `detector.py` there is a **prototype of
+Cao's pipeline written for these diagnostics only**, not pipeline code.
+
+**Look at it before reading the tables.** The main app has a **Sarcomere tab**
+(`napari_pipeline/ui/sarcomere_tab.py`). It reads a `*_segmented.tiff` the way
+the Review tab does — channel 3 is the actinin projection and channel 4 the cell
+labels, so nothing is re-projected — and its controls are the parameters the
+sweeps below moved:
+
+| control | reproduces |
+|---|---|
+| **Channel** — actinin vs collagen | §19.9. On one image: 857 z-line objects covering 3.24% of cell area, against **7** and 0.09% for collagen |
+| **Threshold** | §19.5 sweep A — the z-line count moves, the sarcomere length does not |
+| **Chain gate** | §19.5 sweep C — measured live: gate midpoint 1.90 → chain SL 1.98 µm; midpoint 2.30 → chain SL **2.19 µm** |
+| **Patch period maps** | §19.2 — the parameter-free spectral length, which returned **1.843 µm** on that image against the dataset's 1.84 |
+
+The readout prints the gate midpoint directly beneath the chain sarcomere
+length, because the relationship between those two numbers is the finding.
+The tab is read-only: it writes no file and touches no pipeline state, and its
+layers are removed when you leave it. It is also the tool for D6 — the one
+diagnostic that cannot be run without a person looking.
+
+**Verdict: the z-line half is viable and the sarcomere length is real; the
+chain half, as specified in §18.2, is not.** Two of §18's own predictions were
+wrong and are corrected below.
+
+| | result | reading |
+|---|---|---|
+| **D1** projection | striation peak in **41/41** images; **mean-Z is the best input**, not the worst | pass, but the statistic is weaker than it looks — see below |
+| **D2** sarcomere length | **1.84 µm** median (IQR 1.65–2.00), unimodal, 1.77–1.92 across all 4 mice | pass |
+| **D3** alignment | coherence median **0.234**; **9.5%** of cell area above 0.5; orientation dispersion **0.65** | poorly aligned, as expected — but see the correction |
+| **D4** saturation | **7×** enriched inside z-lines; median 0.6% of z-line px, worst image **64%** | usable, needs a per-image flag |
+| **D5** tuning | SL stable over the threshold, **tracks the chaining gate midpoint almost 1:1** | **fail** for the chain |
+| **D6** annotation | 10 crops prepared; scoring needs two humans | **not run** |
+| **D7** two instruments | ρ = **+0.68** (p = 1e-11), chain biased **+0.147 µm** high | correlated, chain is the biased one |
+| **D8** depth | median \|full − truncated\| = **0.018 µm**; ρ vs n_z = **−0.023** (p = 0.89) | pass, cleanly |
+| **D9** negative controls | collagen rejected 898 → **6** objects; **clover not rejected** (554) | **fail on specificity** |
+
+### 19.1 D1 — the striation is there, and the mean projection is the right input
+
+41 images, five inputs each, radial power spectrum inside cell masks against a
+power-law fit, peak sought in 1.2–2.4 µm.
+
+| input | median prominence | images > 1.5× | median peak λ |
+|---|---|---|---|
+| **mean over Z** (what the pipeline does) | **2.19** | **41/41** | 1.76 µm |
+| max over Z | 1.98 | 41/41 | 1.76 µm |
+| single sharpest slice | 1.74 | 37/41 | 1.74 µm |
+| sharpness-trimmed sub-stack | 2.19 | 41/41 | 1.76 µm |
+| the shipped channel 3 | 2.19 | 41/41 | 1.76 µm |
+
+> **§18.4 predicted the opposite and was wrong.** It reasoned that averaging
+> over a 3.0–8.9 µm stack would attenuate a non-planar periodic pattern, and
+> that sarcomere detection would need its own projection. It does not. **Mean-Z
+> is the best of the four**, max is worse, and the single sharpest slice is
+> worst — the mean is averaging *noise* down faster than it averages signal
+> away, because CM stacks are shallow and the myofibrils are near-planar within
+> them. `z_sharpness_trim` keeps nearly every slice here, so the trimmed variant
+> is the mean. **P24 still has no job, and no new projection path is needed** —
+> which removes the largest piece of work §18.5 anticipated.
+
+**But the prominence is not by itself evidence of sarcomeres.** Run inside CF
+cell masks at CF's own pixel size, channels that contain no sarcomere gives
+**2.17** (actin) and **2.26** (clover) — as high as CM actinin's 2.32. Only the
+*within-CM* ranking carries information: actinin **2.32** > clover 1.61 > ruby
+1.23 > collagen 1.03. Read D1 as "a periodic component exists and it is
+strongest in the actinin channel", not as a detection.
+
+### 19.2 D2 — 1.84 µm, and it is actinin-specific within CM
+
+7,384 64×64 px patches (11.5 µm, ~6 sarcomeres) covering ≥80% cell area, each
+scored by the same power-law-excess statistic, calibrated against a 1/f null
+(80 synthetic draws: prominence median 2.0, p95 3.5, max 4.2 → threshold 5.0).
+
+**859 of 7,384 patches (11.6%)** clear the null, in 41/41 images, none at zero.
+
+| | p5 | p25 | **median** | p75 | p95 |
+|---|---|---|---|---|---|
+| λ (µm) | 1.49 | 1.65 | **1.84** | 2.00 | 2.43 |
+
+Per mouse: 1819 **1.77**, 1820 **1.84**, 1914 **1.77**, 1915 **1.92**. Per
+genotype: I61Q 1.84, WT 1.77.
+
+Same estimator on channels with no sarcomeres, same masks, same images:
+
+| channel | patches above null |
+|---|---|
+| **CM actinin** | **13.3%** |
+| CM clover | 0.6% |
+| CM ruby | 0.2% |
+| CM collagen | **0.0%** |
+
+A 20–60× separation within the dataset. **This is the strongest positive result
+of the nine** and it settles §18.4's D2 gate: the sarcomere length is
+**1.84 µm**, between Cao's immature 1.6–1.8 and the adult-mouse 2.2. Neither
+published band is right for this data; the bandpass should be built on 1.84.
+
+*Not settled:* CF actin clears the same null in **62%** of patches at λ 1.73 µm.
+Non-muscle stress fibres carry genuine α-actinin periodicity, so this is not a
+clean negative — but it means the instrument measures **periodic fibrillar
+structure**, not sarcomeres as such. That distinction has to be carried into any
+biological claim.
+
+### 19.3 D3 — the data is poorly aligned, and coherence is the wrong handle
+
+| | median | IQR |
+|---|---|---|
+| structure-tensor coherence inside cells | **0.234** | 0.218–0.256 |
+| fraction of cell area with coherence > 0.5 | **0.095** | 0.080–0.135 |
+| coherent domains ≥ 40×40 px per image | **3** | 1–5 |
+| their share of cell area | **0.030** | 0.016–0.059 |
+| orientation dispersion, 0 = aligned, 1 = uniform | **0.65** | 0.53–0.74 |
+
+This is §18.4's "small, fragmented domains" branch, and it confirms the premise
+of §18.3 with numbers: **3% of cell area sits in a coherent domain large enough
+to hold four sarcomeres**, and orientation is close to uniform. Peterson's
+preparation this is not.
+
+> **§18.3's proposed rescue does not work either, and that is the second
+> correction.** It proposed gating the local estimator on structure-tensor
+> coherence, taking α₀ from the tensor. But **coherence does not predict where a
+> period is detectable**:
+>
+> | coherence bin | patches | above null |
+> |---|---|---|
+> | ≤ 0.15 | 220 | 5.0% |
+> | 0.15–0.20 | 1,724 | 12.2% |
+> | 0.20–0.25 | 2,177 | **14.1%** |
+> | 0.25–0.30 | 1,487 | 11.6% |
+> | > 0.30 | 1,776 | 8.8% |
+>
+> Detection *falls* in the most coherent patches. The tensor at this scale is
+> following cell edges and bright blobs, not striation, so gating on it would
+> discard good patches and keep bad ones. **The orientation-agnostic radial
+> statistic used in D1/D2 is the one that works, and it needs no orientation
+> estimate at all** — which is the cleanest possible answer to the §18.3
+> problem: do not correct for orientation, do not measure it, collapse it.
+
+### 19.4 D4 — saturation is concentrated exactly where it hurts
+
+Saturation is **6.9× enriched** inside detected z-lines relative to the rest of
+the cell (median), which is what one expects — z-lines are the brightest thing
+in the channel — and it is why §11's image-wide 0.77% understates the risk.
+
+| | median | max |
+|---|---|---|
+| saturated fraction, whole image | 0.0005 | 0.027 |
+| saturated fraction, inside cells | 0.0017 | 0.112 |
+| **saturated fraction, inside z-lines** | **0.0060** | **0.640** |
+| z-line objects touching a saturated pixel | 0.050 | **0.950** |
+
+Typical images are fine at 0.6%. **The worst image has 64% of its z-line pixels
+saturated and 95% of its objects touching saturation** — its z-line *shapes*,
+and therefore every orientation-based tracing rule, are not trustworthy. The
+"round" (orientation-unusable) fraction is a stable 0.28 and does **not** rise
+with saturation (r = −0.24), so clipping is not the main cause of unusable
+orientations. This wants a per-image QC column, not a code change.
+
+### 19.5 D5 — the threshold is safe; the chaining gate is not
+
+12 images, three per mouse.
+
+**Sweep A — threshold percentile (band 1.2–2.6, gate 1.2–2.6).** The z-line
+count moves 4.8× and the sarcomere length does not:
+
+| threshold %ile | 85 | 88 | 90 | 92 | 94 | 96 | 98 |
+|---|---|---|---|---|---|---|---|
+| z-line objects | 1441 | 1270 | 1111 | 940 | 748 | 554 | 300 |
+| **median SL (µm)** | 1.978 | 1.963 | 1.946 | **1.960** | 1.983 | 1.970 | 2.004 |
+
+That is the plateau §18.4 asked for — a 1.5% spread in SL across the whole
+usable threshold range.
+
+**Sweep C — the chaining distance gate (band and threshold fixed).** The z-line
+objects are *identical* in every row; only the connection rule changes:
+
+| gate (µm) | 1.25–2.32 | 1.60–2.20 | 1.40–2.40 | 1.20–2.60 | 1.00–3.00 | 0.90–3.50 |
+|---|---|---|---|---|---|---|
+| gate midpoint | 1.785 | 1.900 | 1.900 | 1.900 | 2.000 | 2.200 |
+| **median SL (µm)** | **1.860** | 1.889 | 1.905 | 1.960 | **2.154** | **2.385** |
+
+**The reported sarcomere length tracks the midpoint of the gate that was used
+to find it.** Widening the gate from ±0.7 to ±1.3 µm about the same centre moves
+SL by 0.07 µm; moving the centre by 0.4 µm moves SL by 0.53 µm. This is the
+§12 failure mode exactly — a metric reporting its own tuning parameter — and it
+means **a chain-derived sarcomere length is close to circular**: it can only
+return what the gate was told to look for. The spectral estimate of §19.2 has no
+such parameter and is the one to trust.
+
+*Sweep B (the bandpass band) is intermediate:* SL 1.80–2.06 across five bands,
+with the narrow 1.2–2.0 band pulling SL down to 1.80. Less severe than the gate,
+worse than the threshold.
+
+### 19.6 D6 — not run
+
+The **Sarcomere tab** is the tool for this: load an image, toggle **Z-lines**
+against **Source**, and judge. Ten 256×256 px crops spanning all four mice are written to
+`docs/snippets/sarcomere_diagnostics/d6_crops/` with raw and auto-overlay PNGs
+and an index (median 302 automatic ROIs per crop). Scoring needs two independent
+human annotators and an F-score against their union, as Cao did; **no substitute
+was invented for it.** Until this runs there is no evidence the z-line mask is
+right, only that it is stable (D5) and channel-specific (D2, D9).
+
+### 19.7 D7 — the instruments correlate, and the chain is the biased one
+
+76 cells carried both instruments (≥5 chained sarcomeres and ≥3 patches above
+the null), out of 211.
+
+| | median |
+|---|---|
+| chain-derived SL | 1.953 µm |
+| patch-spectral SL | 1.825 µm |
+| difference (chain − patch) | **+0.147 µm** (IQR +0.072 … +0.227) |
+| Spearman ρ | **+0.680** (p = 1.4 × 10⁻¹¹) |
+| corr(\|difference\|, coherence) | −0.260 |
+
+ρ = 0.68 across 76 cells is real agreement — the two instruments are measuring
+the same quantity, which is the §18.4 "agreement" branch, and the disagreement
+does shrink as coherence rises.
+
+> **§18.3 predicted the patch estimator would bias *high* through orientation
+> mixing. It biases low relative to the chain, and the chain is the one at
+> fault.** The +0.147 µm offset is the D5 gate effect: the chain's gate is
+> centred at 1.90 µm and the chain returns 1.95, while the parameter-free
+> spectral estimate returns 1.83. The predicted failure mode was real in
+> principle but is swamped by a larger one that §18 did not anticipate.
+
+### 19.8 D8 — depth invariance, passed cleanly
+
+All 41 stacks truncated to the same 10 centre slices (the dataset minimum),
+re-projected, re-detected — §13's design applied to sarcomere length.
+
+| | full stacks | truncated to 10 |
+|---|---|---|
+| median SL | 1.954 µm | **1.938 µm** |
+| median per-image \|full − truncated\| | — | **0.0178 µm** (p95 0.064) |
+| spectral peak λ | 1.755 µm | 1.772 µm |
+| z-line objects | 935 | 932 |
+| **SL vs original n_z** | **ρ = −0.023 (p = 0.89)** | ρ = −0.120 (p = 0.45) |
+| full-vs-truncated rank agreement | — | ρ = **+0.856** |
+
+Sarcomere length is independent of how many slices were acquired, at the 0.02 µm
+level. §18.4 set the strict reading for this test — a physical length has no
+excuse to track slice count — and it passes. It is also the second, independent
+confirmation of §19.1: discarding up to two-thirds of every stack changes
+nothing, so depth is not carrying the striation signal.
+
+### 19.9 D9 — the threshold *type* is the whole ballgame, and specificity fails
+
+Run first with the prototype's percentile threshold, then again with an
+**absolute** threshold calibrated on CM actinin and applied unchanged to
+channels that contain no sarcomeres — which is what Cao used, and why.
+
+| channel | percentile thr: objects | **absolute thr: objects** | absolute: chains |
+|---|---|---|---|
+| **CM actinin** (positive) | 940 | **898** | 258 |
+| CM collagen | 732 | **6** | 1 |
+| CM clover | 988 | **554** | 125 |
+| CM ruby | 940 | **100** | 20 |
+| CF actin | 1682 | **122** | 26 |
+
+**Two findings.**
+
+1. **A percentile threshold destroys the method.** It passes a fixed *fraction*
+   of pixels whatever the input, so collagen produced as many "z-lines" as
+   actinin. Cao's fixed absolute threshold is not a convenience, it is
+   load-bearing, and §18.2's note that it is "a tuning constant that decides the
+   answer" had it backwards — the constant is fine (D5 sweep A), the *kind* of
+   threshold is what decides.
+2. **With the absolute threshold, collagen is cleanly rejected (898 → 6) and
+   clover is not (554).** The donor channel is punctate at the right spatial
+   scale and survives a bandpass built for z-lines. So the detector is not
+   actinin-specific against every channel, only against the smooth ones.
+
+**And at chain level, nothing discriminates at all.** Median "sarcomere length"
+was 1.96–2.27 µm and mean chain length 2.0–2.5 z-lines for *every* channel
+tested, sarcomeres or not — the D5 gate effect again, seen from the other side.
+Chain statistics are manufactured by the rules, so **the negative controls are
+passed or failed at the z-line stage, and the chain adds no evidence.**
+
+### 19.10 What this changes about §18
+
+**Keep:** the goal (§18.1); Cao's stage 1 with an absolute threshold; the
+`sarcomere.py` / separate-outputs / registry-gate shape of §18.5; the §18.6
+statement that CM cannot support a powered genotype contrast.
+
+**Change:**
+
+- **No new projection path.** D1/D8 kill the largest anticipated work item —
+  the existing mean-Z projection is the best available input and P24 stays
+  closed.
+- **The band is 1.84 µm**, not Cao's 1.6 and not the adult 2.2. Both published
+  bands are wrong for this data.
+- **Drop orientation correction and coherence gating entirely** (§18.3). The
+  radial statistic is orientation-agnostic and works; the tensor does not
+  identify where sarcomeres are.
+- **The threshold must be absolute**, calibrated once on actinin, and the
+  calibration must be re-checked against the negative channels — that check is
+  the deliverable, not the constant.
+- **Report the spectral sarcomere length as primary.** It is parameter-free,
+  depth-invariant, channel-specific and mouse-consistent. Chain-derived SL is
+  circular and must not be reported as a measurement of length.
+
+**Open before any of this becomes pipeline code:**
+
+1. **D6.** Nothing here shows the z-line mask is *correct*.
+2. **Clover specificity** (D9). Either a rule that separates z-lines from FA
+   puncta, or an explicit statement that the mask is "periodic fibrillar
+   structure in the actinin channel".
+3. **What the chain is actually for.** If per-link sarcomere length is
+   circular, the chain's remaining value is *topological* — how many sarcomeres
+   in a row, how straight, how many myofibrils per cell — and those need their
+   own D5-style sweep before they are trusted. §18.1's stated goal has to
+   narrow accordingly: the chain is a myofibril *identifier*, not a length
+   instrument.
+
+---
+
+## 20. The myofibril tracing, reworked against Cao's flowchart — 2026-08-28
+
+§19 validated stage 1 (the z-line mask) and the spectral length. It did not
+look hard at stage 2. Prompted by a report that "the segmentation is not
+working well", Cao et al. Fig. 4g was read back against the implementation
+line by line. **Four deviations from the paper, one of them a plain bug.**
+
+The measured geometry the whole section rests on: on the CM dataset a z-disk is
+**6–8 px along its length by ~3.5 px across, spaced ~10 px** (0.18 µm/px, so
+1.1–1.4 µm × 0.6 µm, 1.8 µm apart). That last number is the §19.2 spectral
+length, 1.84 µm, arrived at independently. Cao's pixel scale is 5.6 px/µm
+against our 5.56, so their pixel constants transfer almost unchanged — which is
+what makes the comparison worth making at all.
+
+### 20.1 Orientation was measured off the wrong thing
+
+Cao skeletonises each object, fits a least-squares line to the skeleton, and
+labels the object **round** — no usable orientation — when the skeleton is
+shorter than 0.71 µm (their 4 px, our 3.9). `zline_objects` was instead using
+the ellipse major axis for both.
+
+The two disagree, and the disagreement is not marginal:
+
+| "round" by | fraction of objects |
+|---|---|
+| ellipse major axis < 3.9 px (what the code did) | 23–35% |
+| **skeleton < 3.9 px (Cao's actual test)** | **85%** |
+
+The bandpass annulus removes everything coarser than the sarcomere spacing, so
+a 7 × 3.5 px z-disk comes out of it very nearly isotropic. Its ellipse
+orientation is noise. Feeding that noise to rule 10 (orientations within 30°)
+and rule 13 (link perpendicular to the z-line) rejected real connections and
+accepted arbitrary ones. Cao's own test calls these objects what they are.
+
+### 20.2 The perpendicularity rule was inverted — 90° of convention
+
+`skimage.regionprops.orientation` is measured **from the row axis**: a bar
+lying along x reads 90°. The connection angle was computed as
+`degrees(atan2(dy, dx))`, measured **from the column axis**: a link running
+along x reads 0°. The two were compared directly.
+
+```
+horizontal bar: regionprops orientation = 90.0 deg
+horizontal link: atan2(dy, dx)          =  0.0 deg
+```
+
+So step 13 kept precisely the links it was meant to reject — those running
+*along* a z-line rather than across it — and, worse, the same quantity was the
+primary sort key for **every** candidate pair, crowded or not. Everything now
+uses one convention, `atan2(dy, dx)` mod 180, and `zline_objects` produces its
+angle from the skeleton fit in that convention rather than converting.
+
+### 20.3 Two steps of the flowchart were missing
+
+- **Selection (steps 14–19).** Cao iterates z-line by z-line and picks that
+  z-line's best partner — straightest resulting fibril normally, most
+  perpendicular in a crowded region. The code sorted every candidate pair once,
+  globally, by (inverted) perpendicularity, and took them greedily. Now: sweep
+  the objects largest-first, best partner per z-line, repeat until nothing more
+  connects.
+- **Endpoint connection (step 20 / their Fig. 4f).** Join chain endpoints
+  within 2.5 µm when both resulting angles exceed 120° and sum to under 360°.
+  Absent entirely. Note that at our defaults 2.5 µm is *inside* the 2.6 µm
+  chain gate, so it recovers only links the rules dropped on degree or cycle
+  grounds; for Cao it reached one pixel beyond their gate.
+
+### 20.4 The paper's rules are not sufficient on this data
+
+Fixing all of the above helps and does not fix it. Cao's rules 3, 5 and 13 all
+need to know which way a z-line points, and after §20.1 we know that 85% of
+ours do not point anywhere. What is left is distance plus straightness, and
+inside a 6.7–14.4 px gate a dense field of round blobs offers candidates in
+every direction.
+
+The check: trace with no direction input at all, then compare each link to the
+local spectral fibril direction on the patches where one clears the null
+(§20.8). Cao's rules put their links at a **median 36.2° off it, 42% within
+30°** — better than the 45° / 33% of a random baseline, but not much, and
+nothing like the near-alignment a real myofibril trace should show. *(An
+earlier version of this section said "chance, 41–42°"; that used the
+mis-gated direction map of §20.8 as the reference and was too harsh. The
+conclusion — that the rules alone are weak here — is unchanged.)*
+
+So `trace` now takes an orientation constraint from a measurement this data
+*does* support. `fibril_direction` is `dominant_period` with the argmax kept in
+2-D rather than radially averaged: a striation's wave vector points along the
+fibril, so the angle of the strongest in-band component is the direction a link
+should take. Same patch grid, same 1/f-null prominence gate, no new parameter
+beyond Cao's own 30° tolerance, and NaN where nothing is periodic — there the
+paper's rules apply unchanged. **This is the one deliberate departure from the
+paper and it is switchable (`use_direction=False`, and a checkbox in the tab).**
+
+### 20.5 What it buys, measured — **corrected 2026-08-28**
+
+> **The first version of this section overstated the result and is corrected
+> here.** It reported the direction map cutting the gate-slope from 0.59 to
+> 0.38. That was measured with `fibril_direction` gated at `PROM_MIN = 5.0`,
+> the threshold calibrated for the *radial* statistic. §20.8 shows that
+> statistic's own null sits at 11–24, so a gate of 5 passed 99.5% of patches —
+> it gated nothing, and the "constraint" was mostly following noise. Re-run
+> with the proper gate, the direction map covers 14% of in-cell patches and
+> moves the slope from 0.59 to **0.51**. The 0.38 is real, but it belongs to
+> the reciprocal test of §20.9, not to this.
+
+The non-circular test is §19.5's sweep C: does the chain length still just
+report the gate it was given? 8 CM images, identical z-line objects in every
+row, only the gate changing.
+
+| gate (µm) | midpoint | rules only | + direction | + reciprocal |
+|---|---|---|---|---|
+| 1.0–2.4 | 1.700 | 1.926 | 1.919 | 1.897 |
+| 1.2–2.2 | 1.700 | 1.867 | 1.868 | 1.864 |
+| 1.2–2.6 | 1.900 | 2.003 | 1.982 | 1.946 |
+| 1.4–2.4 | 1.900 | 1.939 | 1.928 | 1.924 |
+| 1.4–3.0 | 2.200 | 2.197 | 2.147 | 2.072 |
+| 1.6–3.0 | 2.300 | 2.230 | 2.190 | 2.100 |
+| **slope on the midpoint** | | **0.59** | **0.51** | **0.38** |
+
+The spectral length on the same 8 images is **1.843 µm** and does not move at
+all.
+
+**None of this makes the chain a length instrument.** 0.38 is not 0. §19.5
+stands unchanged: quote `patch_maps`, never the chain. What improved is the
+chain's job — identifying myofibrils — and that is visible: on a striated field
+the chains run across the striations in coherent near-parallel runs, where
+before they scattered in every direction. Longest chain on the reference image
+goes from 8 z-lines to 14, and the median from 2 to 4.
+
+### 20.6 Smaller things
+
+- `bandpass` zero-padded to the next power of two, putting a step edge at the
+  image border whose broadband spectrum lands inside the annulus. Now mirrors.
+  **A no-op on this data** — the CM stacks are 1024 × 1024, already a power of
+  two — so no §19 number changes. It would have mattered on anything else.
+- Raising the minimum object area toward the true z-disk size (18 px) was
+  tried and is wrong: it only loses objects and links and pushes the chain
+  length *away* from the spectral value. Left at 2 px.
+
+### 20.8 The directional prominence needed its own null
+
+`fibril_direction` keeps the argmax over the sarcomere band in 2-D instead of
+averaging it radially. The maximum of a few hundred noisy ratios is much bigger
+than their mean, so the statistic is on a completely different scale from
+`dominant_period`'s — and it was first shipped gated at `PROM_MIN = 5.0`, which
+was calibrated for the radial one.
+
+300 synthetic draws at the background slope measured from real patches
+(P ~ k^-2.6, from the fitted power law of 200 in-cell patches):
+
+| statistic | median | p95 | p99 | max |
+|---|---|---|---|---|
+| radial (`dominant_period`) | 1.47 | 2.33 | 3.04 | 3.22 |
+| **directional (`fibril_direction`)** | **11.24** | **18.60** | **20.52** | **23.96** |
+
+*(The radial row is this null, not §19's — §19's 80-draw null gave 2.0 / 3.5 /
+4.2 and its 5.0 threshold is conservative against either.)*
+
+So `PROM_MIN` sat below the directional null's **median**. On real actinin it
+passed **99.5%** of in-cell patches. `DIR_PROM_MIN = 26.0` sits above the null's
+maximum and passes **14%**, which lines up with the 16% the radial estimator
+passes on the same images. §20.5 is corrected accordingly.
+
+The general lesson, and it is the §12 lesson again: a threshold belongs to a
+statistic, not to a module. Reusing one across a changed estimator is how a
+gate silently becomes a no-op.
+
+### 20.9 Filtering — what discriminates a z-disk is context, not shape
+
+Three candidates were measured on 8 CM images, against the collagen channel as
+the negative control (§19.9's control, re-used).
+
+**Separation.** Blobs holding more than one z-disk are split by watershed from
+intensity peaks, the same shape as `segmentation._split_fused_cells`. The
+surface has to be the **raw** channel: the bandpass annulus is band-limited to
+the sarcomere spacing, so a bandpass blob has one peak by construction and
+splitting on it is nearly a no-op (15 blobs split, against 27 on the raw). On
+the raw actinin it splits 4–7% of blobs, worth **+10% objects and +10% links**,
+with the collagen count unmoved. Cheap and free; on by default.
+
+**Shape gates.** Area and length windows around the measured 6–8 × 3.5 px
+z-disk. These do **not** work, for the same reason 85% of the objects are
+round: the annulus makes everything the same size and shape, so a gate cuts
+signal and noise alike.
+
+| config | objects | links | median chain | collagen objects | collagen links |
+|---|---|---|---|---|---|
+| split only | 9003 | 3489 | 4 | 154 | 3 |
+| + area ≥ 0.20 µm² | 7787 | 2827 | 4 | 128 | 3 |
+| + area 0.20–1.6, len ≤ 2.0 µm | 7504 | 2473 | 4 | 125 | 3 |
+| + area 0.30–1.6, len ≤ 2.0 µm | 6360 | 1940 | 4 | 95 | 0 |
+
+13% of the objects and 19% of the links for no change in the negative control.
+The gates are exposed as parameters on `zline_objects` and **default to off**;
+they are there to be swept, not because a value is recommended.
+
+**Reciprocal support — this is the filter that works.** Cao asks a one-sided
+question, "does this z-line point at that one", and on a round object it cannot
+be asked. Asked from both ends instead, and answered from the neighbourhood
+when the object itself cannot: a link survives only if there is evidence of a
+fibril axis through *each* end — the object's own orientation, the chain it is
+already in, or another z-disk collinear on the far side within 30°.
+
+| | objects | links | chains | median chain | in a chain of ≥3 |
+|---|---|---|---|---|---|
+| actinin, rules only | 8591 | 4713 | 2461 | 2 | 0.50 |
+| **actinin, reciprocal** | 8591 | **3178** | **950** | **4** | 0.45 |
+| collagen, rules only | 152 | 31 | 25 | 2 | 0.11 |
+| **collagen, reciprocal** | 152 | **3** | **1** | 4 | **0.03** |
+
+Collagen links fall 31 → 3 while actinin keeps two thirds of its links: the
+collagen-to-actinin link ratio goes from 0.007 to **0.001**, a five-fold gain
+in specificity that no shape gate produced. It also takes the gate-slope from
+0.51 to 0.38 (§20.5), and it is what raises the median myofibril from 2 z-lines
+to 4.
+
+And on §20.4's own test — traced with **no** direction input, so the comparison
+is not circular, then measured against the spectral fibril direction:
+
+| | median angle off the fibril direction | within 30° |
+|---|---|---|
+| random baseline | 45.0° | 0.333 |
+| Cao's rules alone | 36.2° | 0.421 |
+| **+ reciprocal support** | **27.7°** | **0.538** |
+
+That is the cleanest evidence here that the links are following real
+myofibrils: the rule uses no orientation information from outside the object
+set, and the links move most of the way from "barely better than chance"
+towards the independently measured striation direction.
+
+**The cost, stated plainly: the smallest myofibril it can seed is four
+collinear z-disks** — both ends of a seed link need a disk beyond them. Three
+sarcomeres, about 5.5 µm. A genuine run of three is discarded. That is the
+price of not calling every pair of blobs a sarcomere apart a myofibril, and it
+is `reciprocal=False` if the trade is ever wrong for a question.
+
+`detect` now returns `traced`, marking which objects a myofibril claimed; the
+Sarcomere tab colours the unclaimed ones red. On the reference image 53% are
+claimed, and the residue sits where the actinin is visibly unstriated.
+
+### 20.11 Why chains are short — measured, and what fixed it
+
+"Median chain 4 z-lines" does not match what the images show: several fields
+carry obvious long myofibrils. So the question was asked directly — for every
+chain **end**, what is beyond it?
+
+| what lies straight ahead of a chain end (within 35°) | share of 2142 ends |
+|---|---|
+| a z-disk **beyond the distance gate** (mostly 2.6–4.2 µm) | **0.36** |
+| a z-disk inside the gate, but it already has two links | 0.28 |
+| a z-disk inside the gate, free, but refused by a rule | 0.20 |
+| nothing at all | 0.16 |
+
+Of the refusals, 52% were the reciprocal test failing at the *far* end and 32%
+were the direction map.
+
+**What worked: gap bridging.** A single missed z-disk cuts a myofibril in two,
+and Cao's endpoint pass cannot reach across it — at these defaults its 2.5 µm
+is inside the 2.6 µm gate. A second pass spans up to `BRIDGE_K` local spacings,
+but only where the gap is within 25% of a whole multiple of **the chain's own
+median link length**, so it asserts "whole z-disks are missing here" rather
+than "there is something nearby". Bridged links carry the chain's topology and
+are excluded from the returned sarcomeres.
+
+| | median | p90 | max | z-disks in chains ≥8 | gate-slope | link vs fibril dir | collagen links |
+|---|---|---|---|---|---|---|---|
+| no bridging | 4 | 7 | 23 | 0.19 | 0.43 | 26.8° / 0.542 | 3 |
+| **+ bridging (k ≤ 3)** | 4 | **8** | 24 | **0.25** | **0.43** | **26.8° / 0.542** | **3** |
+
+A free win: a quarter more of the traced z-disks land in chains of 8 or more,
+and *every* quality measure is unchanged to three digits. 461 bridges over 8
+images.
+
+**What did not work, and is not in the code:**
+
+- **Excusing the far end when the near end is chain-anchored.** The obvious fix
+  for the 52%. It lengthened nothing (median 4, p90 7, max 22 vs 23) and made
+  the links measurably worse: gate-slope 0.43 → **0.57**, link-vs-fibril
+  agreement 26.8° → 28.6°. Rejected.
+- **Mutual-best matching** for the 28% contention. Identical output.
+- **Structure-tensor orientation from the raw image**, to give the round objects
+  an orientation. At an object centroid it is at chance against the spectral
+  fibril direction (median 44.6°, ideal 90°) — while the bandpass **skeleton**
+  orientation, which the module already uses, sits at **77.2°, 80% beyond 60°**.
+  So the skeleton orientation is good where it exists and the tensor is not a
+  substitute. This is a second, object-level confirmation of §19.3.
+- **An intensity-dip gate**: a link crossing sarcomeres should pass through the
+  dark I-band, a link along a z-line should not. It separates in the right
+  direction but far too weakly to gate on — dip 0.82 against 0.67, distributions
+  heavily overlapped.
+
+### 20.12 The real ceiling, and it is stage 1
+
+The remaining limit is structural, and it is worth stating plainly because no
+amount of tracer tuning will move it.
+
+**The isotropic annulus imposes the sarcomere spacing in every direction,
+including along a z-line.** A long z-line is chopped into blobs spaced ~1.84 µm
+apart *along the band*, which is geometrically indistinguishable from a run of
+z-disks spaced ~1.84 µm apart *across sarcomeres*. Distance and straightness
+cannot tell them apart. Only orientation can — and after the annulus only
+15–25% of objects have one (§20.1). This is why some chains visibly run along
+the bright bands, and why the median chain length sits at 4 while a handful of
+correct chains reach 20+.
+
+The fix is a stage 1 that preserves elongation. A first measurement, on three
+images: a Meijering ridge filter (σ = 1.0–2.0 px, matched to the 3.5 px z-disk
+thickness) in place of the annulus drops the round fraction from 0.77–0.86 to
+**0.61–0.73**. Real, but it is a different detector: it invalidates
+`DEFAULT_THRESHOLD` and everything §19.9 calibrated, so it needs its own
+threshold calibration and its own collagen/clover negative control before it
+can replace anything. That is the next piece of work, not a tweak.
+
+### 20.14 A crossing myofibril cut chains in two — fixed 2026-08-29
+
+Reported from the Sarcomere tab: chains ending for no visible reason, with the
+`direction` rule marking the break, and the break looking like it depended on
+which chain got traced first.
+
+It does, and the mechanism is that **`dir_map` is single-valued at 64-px patch
+resolution**. Where two myofibrils cross, that patch's spectrum names whichever
+one dominates. The other one's links then depart from it by more than `dir_tol`
+and are refused as `'direction'` — so the subordinate myofibril simply ends at
+the crossing, and which one is subordinate is a property of the spectrum, not
+of the chain. The apparent order-dependence is that asymmetry.
+
+Attributing every chain endpoint over 8 CM images to the rule that stopped it
+(1202 ends):
+
+| rule | ends | |
+|---|---|---|
+| `reciprocal` | 392 | 32.6% |
+| `bend` | 357 | 29.7% |
+| `degree` | 166 | 13.8% |
+| **`direction`** | **149** | **12.4%** |
+| no candidate at all | 93 | 7.7% |
+| `orientation` | 45 | 3.7% |
+
+Of those 149, **108 — 9.0% of all chain ends — were a link that continued its
+chain straight** (bend > 135°) and was vetoed anyway. And in **59% of those the
+chain's own axis already departed from that same `dir_map` value by more than
+`dir_tol`**, 31% of them by more than 60°. The map was not describing the
+fibril it was cutting.
+
+**The fix** (`dir_yields`, default on): the direction map may veto a link at an
+end only if it actually describes the chain at that end. If the existing arm at
+either end departs from the same local fibril angle by more than `dir_tol`, the
+map is following a different structure through that patch and is overruled.
+Where it *does* describe the chain, a departing link is still refused — the
+constraint is untouched wherever it means anything. This is the evidence
+`support` already accepts (a chain continuing straight through an object),
+given the same standing against the spectrum that it has against a round
+object's missing orientation.
+
+Note the scope this implies: `dir_yields` can only rescue a chain that already
+exists, so a myofibril whose *seed* falls inside a dominated patch is still
+lost. On real data that is the minority case — `dir_map` is finite at only ~19%
+of link midpoints — which is why the measured gain is what it is.
+
+Measured on the same 8 images, against the same tracer with `dir_yields=False`:
+
+| | before | after |
+|---|---|---|
+| links | 2276 | **2382** |
+| chains | 601 | **584** |
+| median chain length | 4 | **5** |
+| p90 chain length | 8 | 9 |
+| z-disks in chains ≥ 8 | 0.123 | **0.155** |
+| ends killed by `direction` on a straight continuation | 9.0% | **4.7%** |
+| collagen control links (§20.9) | 2 | 2 |
+| gate slope (§19.5) | 0.55 | 0.54 |
+
+Chains go *down* while links go up: they merge rather than multiply, which is
+the signature of joining broken pieces rather than of a loosened gate. The
+negative control and the gate slope are unmoved, so nothing was bought with
+specificity or with more circularity.
+`tests/test_sarcomere_tracing.py::test_a_crossing_fibril_does_not_cut_a_chain_in_two`
+pins it: six collinear z-disks whose second patch is dominated by a crossing
+fibril trace as one chain of 6 with `dir_yields` and as 3 without.
+
+This does **not** touch §20.12, which remains the ceiling.
+
+### 20.15 Loosening `dir_tol` is the wrong lever — measured 2026-08-29
+
+Follow-up to §20.14: z-disks still going unchained on the `direction` rule, with
+the reasonable worry that simply widening `dir_tol` would let wrong links in.
+Three hypotheses were tested and **two were refuted**, which is the useful part.
+
+**Refuted 1 — "the vetoing patches are the unreliable ones."** For every
+candidate pair whose midpoint has a finite `dir_map`, split by whether it was
+refused as `direction`:
+
+| | refused | accepted |
+|---|---|---|
+| directional prominence | med 34.9 (p25 30.5) | med 38.4 (p25 32.0) |
+| 3×3 patch coherence | med **0.779** | med 0.551 |
+
+The vetoing patches are *more* coherent and equally prominent. The map is not
+noisy where it cuts — it is confidently describing a different real structure.
+So a confidence-weighted tolerance would loosen the gate precisely where it is
+most trustworthy. **Do not scale `dir_tol` by prominence or coherence.**
+
+**Refuted 2 — "the crossing fibril is there as a second spectral mode."** Taking
+the per-angle-bin excess over the 1/f fit instead of the argmax, and asking
+whether a vetoed straight link matches any mode above `DIR_PROM_MIN`: 8.3% match
+the dominant mode, **10.4% the second**, 79.2% **no mode at all**. Only 21% of
+patches have ≥2 modes. A multi-modal direction map would address a fifth of the
+cases at best. **Not worth the machinery.**
+
+**Confirmed — the map is read at the wrong place.** `fibril_direction` strides by
+half a patch, so a point lies inside up to four 64-px windows, but `local_dir`
+consulted the single nearest patch *centre* — a median **12.8 px (2.31 µm)** from
+the link, further than a whole sarcomere, and not necessarily a patch that
+covers it at all. **16.1% of all `direction` rejections had a covering patch
+that agreed within the existing `dir_tol`.** An angle measured over a window
+describes that window; that was a sampling bug, not a tolerance that is too
+tight.
+
+`dir_cover` (default on) fixes it, and is deliberately **rescue-only**: where
+the nearest centre is NaN the map still says nothing and Cao's rules apply
+unchanged. Letting covering patches also *extend* the map into ground it had no
+opinion about was tried and rejected — it cost 144 links and 52 chains for
+nothing any control could see (2382 → 2238 links, chains 584 → 532, z-disks in
+chains ≥8 0.155 → 0.143).
+
+Rescue-only, on the 8 images, against §20.14's endpoint:
+
+| | §20.14 | + `dir_cover` |
+|---|---|---|
+| links | 2382 | **2422** |
+| chains | 584 | 587 |
+| z-disks in chains ≥ 8 | 0.155 | **0.160** |
+| collagen control links | 2 | 2 |
+| gate slope | 0.54 | 0.54 |
+
+**And on `dir_tol` itself.** The collagen control is pinned at 2 links and cannot
+price a loosened gate, so this was run against **clover**, the control §19.9
+says is *not* cleanly rejected and is therefore the sensitive one (6 images):
+
+| | actinin links | clover links | ratio | z-disks in chains ≥8 |
+|---|---|---|---|---|
+| `dir_cover=False`, tol 30 | 1969 | 205 | 9.6 | 0.157 |
+| `dir_cover=False`, tol 45 | 2014 | 206 | 9.8 | 0.164 |
+| `dir_cover=False`, tol 60 | 2030 | 208 | 9.8 | 0.172 |
+| `dir_cover=True`, tol 30 | 2005 | 205 | 9.8 | 0.163 |
+| `dir_cover=True`, tol 45 | 2033 | 206 | 9.9 | 0.162 |
+| `dir_cover=True`, tol 60 | 2047 | 208 | 9.8 | 0.168 |
+
+So the worry is half right in an unexpected way: doubling `dir_tol` from 30° to
+60° does **not** measurably let wrong links in — clover moves 205 → 208 and the
+specificity ratio is flat — but it also buys almost nothing, **+3% links**. The
+direction gate is not what discriminates here (the reciprocal test is, §20.9)
+and it is not what is limiting chain length either. `DIR_TOL_DEG` stays at
+Cao's 30°: there is no evidence for moving it in either direction, and leaving
+it at the paper's value keeps one fewer free parameter.
+
+**Where the chains actually end now**, after §20.14 and this (1174 endpoints):
+
+| rule | ends | | vs §20.14 |
+|---|---|---|---|
+| `reciprocal` | 431 | 36.7% | ↑ |
+| `bend` | 346 | 29.5% | — |
+| `degree` | 183 | 15.6% | ↑ |
+| no candidate in the gate | 97 | 8.3% | — |
+| `direction` | **71** | **6.0%** | was 12.4% |
+| `orientation` | 46 | 3.9% | — |
+
+`direction` has gone from the fourth-largest cause to the fifth, and straight
+continuations killed by it from 9.0% of all ends to **3.2%**. What remains is
+`reciprocal` and `bend` — and §20.12, which is upstream of all of it.
+
+### 20.13 Still open
+
+D6 (§19.6) is untouched: none of this is evidence the z-line **mask** is
+correct, only that the chains built on it are now built the way the paper says
+and that they survive a negative control five times better. Clover specificity
+(§19.9) is unchanged — collagen is rejected, the donor channel was never
+re-tested against any of this. The chain's topological metrics — runs per cell,
+chain length, straightness — still have no D5-style sweep and are still not in
+`METRIC_REGISTRY`. The four-z-disk floor is a hard-edged definition that has
+had no sensitivity analysis of its own, and neither has `dir_yields`' asymmetry
+(§20.14): a myofibril seeded inside a patch another fibril dominates is still
+lost, and nothing has measured how many those are. And §20.12 is the largest open item on
+this method: until stage 1 preserves z-line elongation, a chain running along a
+z-line and a chain crossing sarcomeres are the same object to this tracer.
