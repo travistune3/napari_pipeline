@@ -31,6 +31,12 @@ docs/*
 !docs/snippets/
 docs/snippets/*
 !docs/snippets/*.py
+# Subdirectories need their own negation: the rule above only reaches
+# .py at the top level of docs/snippets.  Scripts are tracked, their
+# outputs (CSVs, PNG crops) are not -- they regenerate from the scripts.
+!docs/snippets/*/
+docs/snippets/*/*
+!docs/snippets/*/*.py
 misc/
 
 # Belt and braces: these are always too large for git, wherever they appear.

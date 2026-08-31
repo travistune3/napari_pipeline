@@ -17,6 +17,7 @@ from .batch_tab import BatchTab
 from .constants import LUT_PATH, PROJECT_DIR
 from .fret_tab import FretTab
 from .review_tab import SegReviewTab
+from .sarcomere_tab import SarcomereTab
 from .segment_tab import SegmentTab
 from .state import PipelineState
 
@@ -50,9 +51,25 @@ def main():
     tab3 = AnalysisTab(viewer, state)
     tabs.addTab(tab3, "Analysis")
 
+    tab_sarc = SarcomereTab(viewer)
+    tabs.addTab(tab_sarc, "Sarcomere")
+
     review_idx = tabs.indexOf(tab_review)
+    sarc_idx = tabs.indexOf(tab_sarc)
+
+    prev_idx = tabs.currentIndex()
 
     def _on_tab_changed(index):
+        nonlocal prev_idx
+        if index == sarc_idx:
+            tab_sarc.on_shown()
+        elif prev_idx == sarc_idx:
+            # The Sarcomere tab's layers are diagnostic overlays; leaving them
+            # behind would clutter every other tab's Layers panel. Only on the
+            # way out — dropping them on every tab change rebuilt the
+            # scenegraph for nothing.
+            tab_sarc.on_hidden()
+        prev_idx = index
         if index == review_idx:
             # Remove (not just hide) Segmentation-tab layers so the Layers
             # panel only shows [Review] layers while this tab is active.
@@ -81,7 +98,7 @@ def main():
         if d:
             p = Path(d)
             folder_label.setText(str(p))
-            for t in [fret_tab, tab1, tab2, tab_review, tab3]:
+            for t in [fret_tab, tab1, tab2, tab_review, tab3, tab_sarc]:
                 t.set_project_dir(p)
             if fret_tab._params_path.exists():
                 fret_tab._load_params()
