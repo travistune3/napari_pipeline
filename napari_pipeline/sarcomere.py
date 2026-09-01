@@ -48,12 +48,13 @@ from skimage import feature, measure, morphology, segmentation
 __all__ = [
     'DEFAULT_SL_UM', 'DEFAULT_THRESHOLD', 'PROM_MIN', 'PROM_NULL_P95',
     'PATCH_PX', 'STRIDE_PX', 'DIR_TOL_DEG', 'ENDPOINT_UM', 'ENDPOINT_BEND',
-    'DIR_PROM_MIN', 'DIR_PROM_NULL_MAX',
+    'DIR_PROM_MIN', 'DIR_PROM_NULL_MAX', 'TIE_FAR_DEG', 'TIE_RATIO',
     'RECIP_TOL_DEG', 'SPLIT_AREA_UM2', 'SPLIT_GAP_UM',
     'BRIDGE_K', 'BRIDGE_FRAC', 'BRIDGE_BEND',
     'RIDGE_SIGMAS_UM', 'RIDGE_DEFAULT_THRESHOLD',
     'bandpass', 'ridge_response', 'stage1',
     'zline_mask', 'zline_labels', 'zline_objects', 'trace',
+    'axis_diff', 'chain_step',
     'detect',
     'dominant_period', 'patch_maps', 'fibril_direction', 'structure_tensor',
 ]
@@ -101,6 +102,15 @@ PROM_MIN = 5.0
 #: this null, passed 99.5% of patches -- i.e. gated nothing.
 DIR_PROM_NULL_MAX = 24.0
 DIR_PROM_MIN = 26.0
+
+#: `fibril_direction`'s tie-break (AUDIT §21.8). A rival peak must sit at
+#: least `TIE_FAR_DEG` from the argmax to count as a different structure
+#: rather than the same lobe, and the argmax keeps the patch unless the rival
+#: is within a factor `TIE_RATIO` of it. 45 deg and 1.5 are chosen so the
+#: tie-break can only act where the spectrum was close to a coin flip: 18% of
+#: contested patches on the CM image measured, none of the clear ones.
+TIE_FAR_DEG = 45.0
+TIE_RATIO = 1.5
 
 PATCH_PX = 64        # 11.5 um at 0.18 um/px, about 6 sarcomeres
 STRIDE_PX = 32
@@ -471,10 +481,50 @@ def zline_objects(zl, px_um=0.18, round_um=0.71, intensity=None,
 # Stage 2 -- myofibril tracing
 # --------------------------------------------------------------------------
 
-def _axis_diff(a, b):
-    """Smallest difference between two axial (mod 180) angles, in degrees."""
+def axis_diff(a, b):
+    """Smallest difference between two axial (mod 180) angles, in degrees.
+
+    Module-level and public because `myofibril.py` needs exactly this
+    comparison and there must be **one** angle convention in the codebase --
+    ``atan2(dy, dx)`` mod 180. Mixing it with `regionprops`' row-axis
+    convention silently inverted the perpendicularity rule once already
+    (AUDIT §20.2), and a second copy of the arithmetic is a second chance to
+    do it again.
+    """
     d = abs(a - b) % 180.0
     return min(d, 180.0 - d)
+
+
+#: The name this was called before it was lifted out of `trace`'s scope.
+#: Kept so nothing that imported the private name breaks.
+_axis_diff = axis_diff
+
+
+def chain_step(a, nbr, P, default):
+    """The median link length of the chain ``a`` belongs to, in pixels.
+
+    Walks out from ``a`` along both of its arms and takes the median of the
+    link lengths it crosses. ``nbr`` is the adjacency list and ``P`` the
+    (n, 2) array of centroids; ``default`` is returned for an object with no
+    links at all -- `trace` passes the nominal sarcomere spacing there.
+
+    Lifted out of `trace` unchanged so `myofibril.py` can measure a chain's
+    own spacing the same way. **A chain's own median spacing is the quantity
+    that lets growth predict where the next z-disk should be without reading
+    it off the distance gate**, which is what AUDIT §19.5 measured as
+    circular.
+    """
+    ds, seen = [], {a}
+    for first in list(nbr[a]):
+        prev, cur = a, first
+        while True:
+            ds.append(float(np.hypot(*(P[prev] - P[cur]))))
+            seen.add(cur)
+            nxt = [k for k in nbr[cur] if k != prev and k not in seen]
+            if not nxt:
+                break
+            prev, cur = cur, nxt[0]
+    return float(np.median(ds)) if ds else float(default)
 
 
 def trace(objs, px_um=0.18, d_lo_um=1.2, d_hi_um=2.6, max_ang_diff=30.0,
@@ -882,20 +932,6 @@ def trace(objs, px_um=0.18, d_lo_um=1.2, d_hi_um=2.6, max_ang_diff=30.0,
                 if best is None or j != best[1]:
                     rej(i, j, 'contended')
 
-    def chain_step(a):
-        """The median link length of the chain ``a`` belongs to, in pixels."""
-        ds, seen_ = [], {a}
-        for first in list(nbr[a]):
-            prev, cur = a, first
-            while True:
-                ds.append(float(np.hypot(*(P[prev] - P[cur]))))
-                seen_.add(cur)
-                nxt = [k for k in nbr[cur] if k != prev and k not in seen_]
-                if not nxt:
-                    break
-                prev, cur = cur, nxt[0]
-        return float(np.median(ds)) if ds else sl_um / px_um
-
     def joining_pass(radius, bend_min, is_bridge, lo=0.0):
         pairs = []
         for i in range(n):
@@ -917,7 +953,8 @@ def trace(objs, px_um=0.18, d_lo_um=1.2, d_hi_um=2.6, max_ang_diff=30.0,
             if is_bridge:
                 if not (nbr[i] or nbr[j]):
                     continue          # a bridge has to extend a real chain
-                step = chain_step(i if nbr[i] else j)
+                step = chain_step(i if nbr[i] else j, nbr, P,
+                                  sl_um / px_um)
                 k = int(round(d / step))
                 if not (2 <= k <= bridge_k) or abs(d - k * step) > bridge_frac * step:
                     continue           # the gap must be whole missing z-disks
@@ -1077,7 +1114,9 @@ def patch_maps(img, mask, px_um, patch=PATCH_PX, stride=STRIDE_PX,
 
 def fibril_direction(img, px_um, patch=PATCH_PX, stride=STRIDE_PX,
                      lo_um=1.4, hi_um=2.4, pad=2, prom_min=DIR_PROM_MIN,
-                     fit_lo_um=0.6, fit_hi_um=8.0):
+                     fit_lo_um=0.6, fit_hi_um=8.0,
+                     resp_ang=None, resp=None, tie_far_deg=TIE_FAR_DEG,
+                     tie_ratio=TIE_RATIO):
     """Local myofibril direction, from the same spectrum `dominant_period` uses.
 
     A striation's wave vector points **along** the fibril, so the angle of the
@@ -1091,6 +1130,48 @@ def fibril_direction(img, px_um, patch=PATCH_PX, stride=STRIDE_PX,
 
     Angles are degrees mod 180 from the column (x) axis, matching
     `zline_objects` and `trace`.
+
+    **The bare argmax cannot tell a striation from a competing in-band
+    periodicity** (AUDIT §21.8). Where three or four myofibrils run in
+    parallel, the *lateral* spacing between them also lands in the 1.4-2.4 um
+    band, so the patch spectrum carries two peaks tens of degrees apart -- the
+    striation along the fibrils and the packing across them -- and this
+    function used to return whichever was larger with no indication that the
+    question had even been close. Measured on a CM image: of 115 in-cell
+    patches carrying two in-band peaks at least 45 deg apart, **18% had the
+    two within 15% of each other**, so a few percent of prominence was
+    deciding a 45-90 deg question. That is what draws a chain across a bundle
+    of parallel myofibrils instead of along one, and worse, it makes `trace`'s
+    ``direction`` rule *endorse* that chain.
+
+    Passing ``resp_ang`` and ``resp`` from `ridge_response` breaks the tie
+    with an **independent** estimator. The z-disks are elongated across the
+    fibril, so the fibril axis is the local ridge angle plus 90 deg; a Hessian
+    eigenvector per pixel is a different measurement from a patch spectrum, so
+    using one to choose between two peaks of the other is not circular. On
+    those 115 patches it sits a median **14.6 deg** from the argmax and
+    **56.8 deg** from the far peak -- it agrees with the spectrum 77% of the
+    time and overrules it in the 23% where the spectrum was contested. Note
+    that this is a far stronger use of ``resp_ang`` than scoring a whole chain
+    by it, which §21.5 measured at AUC 0.669 and rejected: choosing between
+    two stated hypotheses 45 deg apart is a much easier question than
+    classifying a chain outright.
+
+    Left at ``None`` -- the default -- **this function is unchanged**, so
+    nothing §19 or §20 measured moves.
+
+    Parameters
+    ----------
+    resp_ang, resp : ndarray or None
+        Per-pixel ridge angle and response from `ridge_response`, on the same
+        grid as ``img``. Both or neither.
+    tie_far_deg : float
+        How far from the argmax a competing peak must lie to count as a rival
+        rather than as the same lobe.
+    tie_ratio : float
+        The argmax keeps the patch unless a rival's prominence is at least
+        ``1 / tie_ratio`` of it. Above that the patch is contested and
+        ``resp_ang`` chooses.
 
     Returns
     -------
@@ -1140,9 +1221,65 @@ def fibril_direction(img, px_um, patch=PATCH_PX, stride=STRIDE_PX,
             ratio = P[band] / np.maximum(
                 np.exp(np.polyval(coef, np.log(k_band))), 1e-30)
             m = int(np.argmax(ratio))
+            if resp_ang is not None and resp is not None:
+                m = _break_tie(ratio, th_band, m, resp_ang, resp,
+                               i * stride, j * stride, patch,
+                               tie_far_deg, tie_ratio)
             prom[i, j] = float(ratio[m])
             ang[i, j] = float(th_band[m])
     return np.where(prom >= prom_min, ang, np.nan), prom
+
+
+def _ridge_axis(resp_ang, resp, r0, c0, patch, keep_pct=90.0):
+    """Response-weighted mean z-disk orientation over one patch, or None.
+
+    A circular mean at double angle, because these are axial (mod 180)
+    quantities -- averaging 179 and 1 the naive way gives 90, which is the
+    one answer that is certainly wrong. Weighted by the ridge response and
+    restricted to the strongest pixels, so background orientation, which is
+    isotropic noise, does not dilute the estimate.
+    """
+    a = resp_ang[r0:r0 + patch, c0:c0 + patch]
+    w = resp[r0:r0 + patch, c0:c0 + patch]
+    if a.size == 0:
+        return None
+    thr = np.percentile(w, keep_pct)
+    m = np.isfinite(a) & np.isfinite(w) & (w >= thr) & (w > 0)
+    if m.sum() < 20:
+        return None
+    t = np.radians(2.0 * a[m])
+    ww = w[m]
+    return float((np.degrees(np.arctan2(float((ww * np.sin(t)).sum()),
+                                        float((ww * np.cos(t)).sum())))
+                  / 2.0) % 180.0)
+
+
+def _break_tie(ratio, th_band, m, resp_ang, resp, r0, c0, patch,
+               far_deg, tie_ratio):
+    """Choose between the argmax and its strongest far rival using `resp_ang`.
+
+    Returns the index to use. The argmax is kept unless a rival at least
+    ``far_deg`` away is within ``tie_ratio`` of it *and* the ridge angle
+    prefers the rival -- so this can only act where the spectrum was already
+    close to a coin flip, and never overrules a clear winner.
+    """
+    top = float(ratio[m])
+    if top <= 0:
+        return m
+    far = np.abs(((th_band - th_band[m] + 90.0) % 180.0) - 90.0) >= far_deg
+    if not far.any():
+        return m
+    idx = np.flatnonzero(far)
+    k = idx[int(np.argmax(ratio[idx]))]
+    if float(ratio[k]) * tie_ratio < top:
+        return m                      # the argmax wins outright
+    axis = _ridge_axis(resp_ang, resp, r0, c0, patch)
+    if axis is None:
+        return m
+    want = (axis + 90.0) % 180.0      # the fibril runs across the z-disks
+    d_m = abs(((th_band[m] - want + 90.0) % 180.0) - 90.0)
+    d_k = abs(((th_band[k] - want + 90.0) % 180.0) - 90.0)
+    return k if d_k < d_m else m
 
 
 def structure_tensor(img, sigma_grad=1.0, sigma_int=6.0):

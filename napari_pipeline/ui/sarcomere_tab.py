@@ -34,6 +34,7 @@ from qtpy.QtWidgets import (
 
 from napari_pipeline import sarcomere as sarc
 
+from . import layers
 from .constants import DEFAULT_OUTPUT_DIR, PROJECT_DIR
 from .stats import _read_manifest
 
@@ -333,9 +334,11 @@ class SarcomereTab(QWidget):
         self.suppress_combo.setToolTip(
             "Collagen bleed-through into actinin is real here — ρ = 0.21–0.63 "
             "in-cell, residual alpha 0.16–0.28 after the per-slice correction "
-            "in projection.py. But the annulus already discards it as "
-            "low-frequency, so expect no change there; it should matter for "
-            "the ridge, which is not band-limited.")
+            "in projection.py. This tab used to predict that the annulus "
+            "would be immune and the ridge would not. BOTH HALVES ARE WRONG "
+            "(§21.14): at matched output neither moves by as much as 1%, and "
+            "the +5% you see at each method's own threshold is the contrast "
+            "stretch shifting, not z-lines appearing.")
         form.addRow("Collagen suppression", self.suppress_combo)
 
         brow = QHBoxLayout()
@@ -639,40 +642,32 @@ class SarcomereTab(QWidget):
             if n in self.viewer.layers:
                 self.viewer.layers.remove(n)
 
-    def _image(self, name, data, contrast_limits, **create_only):
-        """Update an image layer in place, creating it only if absent.
+    # The five layer helpers below are one-line delegations to
+    # `ui.layers`. They were private methods here until the Myofibril tab
+    # needed the same ones; the bodies moved rather than being copied, so
+    # `set_data`'s fix for the hidden-layer stale-`_indices_view` IndexError
+    # exists once. `tests/test_sarcomere_layers.py` passes unedited across
+    # the move, which is what says the delegation is behaviour-identical.
+    _set_data = staticmethod(layers.set_data)
+    _edge_colors = staticmethod(layers.edge_colors)
 
-        Re-running a detection used to remove every layer and add it back,
-        which tears the whole scenegraph down and rebuilds it inside one
-        callback. On Windows that surfaced as an access violation in
-        glDrawArrays. Reusing the layer also keeps the visibility, opacity
-        and camera the user set on the previous run; `contrast_limits` is
-        derived from the data, so it is always refreshed.
-        """
-        if name in self.viewer.layers:
-            lyr = self.viewer.layers[name]
-            lyr.data = data
-            lyr.contrast_limits = contrast_limits
-            return lyr
-        return self.viewer.add_image(data, name=name,
-                                     contrast_limits=contrast_limits,
-                                     **create_only)
+    def _image(self, name, data, contrast_limits, **create_only):
+        return layers.ensure_image(self.viewer, name, data, contrast_limits,
+                                   **create_only)
 
     def _points(self, name, data, face_color, **create_only):
-        """Update a points layer in place, creating it only if absent.
+        return layers.ensure_points(self.viewer, name, data, face_color,
+                                    **create_only)
 
-        Same reason as `_image`: removing a layer and adding it back inside
-        one callback tears down and rebuilds that visual, which is what the
-        glDrawArrays access violation was. `data` is set before `face_color`
-        because changing the length resets the colours.
-        """
-        if name in self.viewer.layers:
-            lyr = self.viewer.layers[name]
-            lyr.data = data
-            lyr.face_color = face_color
-            return lyr
-        return self.viewer.add_points(data, name=name, face_color=face_color,
-                                      **create_only)
+    def _labels(self, name, data, **create_only):
+        return layers.ensure_labels(self.viewer, name, data, **create_only)
+
+    def _vectors(self, name, data, **create_only):
+        return layers.ensure_vectors(self.viewer, name, data, **create_only)
+
+    def _paths(self, name, paths, edge_width, edge_color, **create_only):
+        return layers.ensure_paths(self.viewer, name, paths, edge_width,
+                                   edge_color, **create_only)
 
     @staticmethod
     def _face_colors(traced):
@@ -687,71 +682,6 @@ class SarcomereTab(QWidget):
         cyan = (0.0, 1.0, 1.0, 1.0)
         red = (1.0, 0.25, 0.25, 1.0)
         return np.array([cyan if t else red for t in traced], np.float32)
-
-    @staticmethod
-    def _edge_colors(color, n):
-        """Normalise an edge colour to something a Shapes layer will take.
-
-        A colour *name* is fine and an (N, 4) array of RGBA is fine, but a bare
-        4-tuple is not: napari cannot tell one RGBA from four colour entries
-        and raises "Should be the name of a color, an array of colors, or the
-        name of a property". One colour for the whole layer is the natural way
-        to write these call sites, so the widening happens here rather than at
-        each of them.
-        """
-        if isinstance(color, str):
-            return color
-        arr = np.asarray(color, np.float32)
-        if arr.ndim == 1:
-            if not n:
-                # An empty (0, 4) array makes napari warn that the colour
-                # "contained illegal values" and fall back to black. The layer
-                # holds no shapes so the colour is moot, but a rule that did
-                # not fire on this image builds an empty layer on every
-                # recompute and the GUI would warn every time.
-                return 'white'
-            return np.tile(arr, (n, 1))
-        return arr
-
-    def _paths(self, name, paths, edge_width, edge_color, **create_only):
-        """Update a shapes layer of paths in place, creating it if absent.
-
-        `Shapes.data` infers the shape type from the layer's existing shapes
-        and falls back to 'polygon' when there are none, so the type is passed
-        explicitly, one entry per path, rather than left to be inferred.
-        """
-        edge_color = self._edge_colors(edge_color, len(paths))
-        if name in self.viewer.layers:
-            lyr = self.viewer.layers[name]
-            # A bare 'path' string breaks the setter when the shape count
-            # grows, and the setter pads edge_width with 1 rather than the
-            # layer's own width, so both are restated here.
-            lyr.data = (paths, ['path'] * len(paths))
-            if paths:
-                lyr.edge_width = edge_width
-                lyr.edge_color = edge_color
-            return lyr
-        return self.viewer.add_shapes(paths, shape_type='path', name=name,
-                                      edge_width=edge_width,
-                                      edge_color=edge_color, **create_only)
-
-    def _labels(self, name, data, **create_only):
-        """Update a labels layer in place, creating it only if absent.
-
-        Same contract as `_image`; see there for why nothing is removed and
-        re-added inside a callback.
-        """
-        if name in self.viewer.layers:
-            self.viewer.layers[name].data = data
-            return self.viewer.layers[name]
-        return self.viewer.add_labels(data, name=name, **create_only)
-
-    def _vectors(self, name, data, **create_only):
-        """Update a vectors layer in place, creating it only if absent."""
-        if name in self.viewer.layers:
-            self.viewer.layers[name].data = data
-            return self.viewer.layers[name]
-        return self.viewer.add_vectors(data, name=name, **create_only)
 
     @staticmethod
     def _orient_vectors(objs, px_um):
@@ -800,12 +730,21 @@ class SarcomereTab(QWidget):
         tab's two checkboxes drive -- rather than a second implementation.
 
         Measured on CM: bleed-through is real (in-cell rho 0.21-0.63, residual
-        2-D alpha 0.16-0.28 after `project_actinin`'s per-slice correction) but
-        subtracting it changes the *annulus* result by essentially nothing,
-        because the annulus discards everything coarser than 2.6 um and
-        bleed-through is a smooth low-frequency background. It should matter
-        for the ridge, which is not band-limited. That is a prediction the
-        control here exists to test.
+        2-D alpha 0.16-0.28 after `project_actinin`'s per-slice correction).
+
+        **The prediction that used to stand here has been tested and is
+        wrong** (AUDIT §21.14). It said the annulus would be immune, being
+        band-limited, and the ridge would not. At each method's own threshold
+        the annulus moves +4.8% of links and the ridge +5.3% -- the annulus is
+        not immune -- and **at matched output, where each variant is
+        re-thresholded to pass the same fraction of in-cell pixels, both move
+        by under 1%**. The apparent effect was the contrast stretch:
+        subtracting alpha*collagen lowers the frame's p99.7 by 1.7-3.3%, so a
+        fixed threshold in stretched units lands lower in raw counts.
+
+        Bleed-through does not affect z-line detection by either filter. The
+        control stays because the bleed-through is real and a reader will
+        reasonably ask.
         """
         mode = _SUPPRESS[self.suppress_combo.currentText()]
         if mode is None:
@@ -822,7 +761,6 @@ class SarcomereTab(QWidget):
         return (_collagen_guided_suppress(collagen, img),
                 '  (collagen-guided suppression)')
 
-    @staticmethod
     @staticmethod
     def _chain_ends(chains):
         """The objects with a free end -- §20.11's population.

@@ -456,3 +456,83 @@ def test_the_direction_map_is_read_over_the_window_it_measured():
     # still stands.
     dir_map[2, 1] = 0.0
     assert sarc.trace(objs, PX, dir_map=dir_map, **kw)[1] == []
+
+
+# ------------------------------------- the direction tie-break (§21.8) ---
+def _striped(shape, angle_deg, period_px, amp=1.0):
+    """A sinusoidal striation whose wave vector points along `angle_deg`."""
+    yy, xx = np.mgrid[:shape[0], :shape[1]]
+    t = np.radians(angle_deg)
+    proj = yy * np.sin(t) + xx * np.cos(t)
+    return amp * (1.0 + np.cos(2 * np.pi * proj / period_px))
+
+
+def test_the_direction_tie_break_is_off_unless_asked():
+    """The audited path must be bit-identical without `resp_ang` (§21.8)."""
+    img = _striped((256, 256), 90.0, SL_PX) + 0.9 * _striped((256, 256), 0.0,
+                                                             SL_PX)
+    a, pa = sarc.fibril_direction(img, PX)
+    resp, ang = sarc.ridge_response(img, PX)
+    b, pb = sarc.fibril_direction(img, PX, resp_ang=None, resp=resp)
+    assert np.array_equal(np.nan_to_num(a, nan=-1), np.nan_to_num(b, nan=-1))
+    assert np.array_equal(np.nan_to_num(pa, nan=-1), np.nan_to_num(pb, nan=-1))
+
+
+def test_a_clear_winner_is_never_overruled_by_the_ridge_angle():
+    """The tie-break may only act where the spectrum was close to a coin flip.
+
+    One striation and nothing competing with it: whatever the ridge angle
+    says, the argmax stands.
+    """
+    img = _striped((256, 256), 90.0, SL_PX)
+    resp, ang = sarc.ridge_response(img, PX)
+    a, _ = sarc.fibril_direction(img, PX)
+    b, _ = sarc.fibril_direction(img, PX, resp_ang=ang, resp=resp)
+    ok = np.isfinite(a) & np.isfinite(b)
+    assert ok.any()
+    assert np.allclose(a[ok], b[ok])
+
+
+def test_a_rival_peak_must_be_far_away_to_count_as_one():
+    """Two peaks in the same lobe are one structure, not a contest."""
+    ratio = np.array([10.0, 9.5, 2.0])
+    th = np.array([20.0, 25.0, 100.0])          # the 25 deg peak is the same lobe
+    m = sarc._break_tie(ratio, th, 0, None, None, 0, 0, 8,
+                        sarc.TIE_FAR_DEG, sarc.TIE_RATIO)
+    assert m == 0                                # nothing near-tied and far
+
+
+def test_the_ridge_angle_picks_the_peak_that_runs_across_the_z_disks():
+    """The fibril axis is the z-disk long axis plus 90 deg (§21.8).
+
+    Two in-band peaks 70 deg apart and near-tied, so the spectrum alone is a
+    coin flip. A ridge angle of 0 deg -- z-disks lying along x -- means the
+    fibril runs at 90, so the 85 deg peak must win even though it is the
+    smaller of the two.
+    """
+    ratio = np.array([10.0, 9.0])
+    th = np.array([15.0, 85.0])
+    ang = np.zeros((8, 8))                       # z-disks along x
+    resp = np.ones((8, 8))
+    m = sarc._break_tie(ratio, th, 0, ang, resp, 0, 0, 8,
+                        sarc.TIE_FAR_DEG, sarc.TIE_RATIO)
+    assert th[m] == 85.0
+
+    # ...and with the z-disks along y the other peak wins, on the same numbers.
+    ang90 = np.full((8, 8), 90.0)
+    m2 = sarc._break_tie(ratio, th, 0, ang90, resp, 0, 0, 8,
+                         sarc.TIE_FAR_DEG, sarc.TIE_RATIO)
+    assert th[m2] == 15.0
+
+
+def test_the_ridge_axis_averages_axially_not_linearly():
+    """179 deg and 1 deg average to 0, not to 90.
+
+    These are mod-180 quantities and the naive mean gives the one answer that
+    is certainly wrong -- the same class of mistake as §20.2's convention mix.
+    """
+    ang = np.zeros((8, 8))
+    ang[:4] = 179.0
+    ang[4:] = 1.0
+    axis = sarc._ridge_axis(ang, np.ones((8, 8)), 0, 0, 8, keep_pct=0.0)
+    assert min(axis, 180.0 - axis) < 5.0

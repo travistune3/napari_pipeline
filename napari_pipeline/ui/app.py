@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 
 import napari
+from qtpy.QtCore import QTimer
 from qtpy.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QTabWidget,
     QFileDialog,
@@ -16,6 +17,8 @@ from .analysis_tab import AnalysisTab
 from .batch_tab import BatchTab
 from .constants import LUT_PATH, PROJECT_DIR
 from .fret_tab import FretTab
+from .myofibril_tab import MyofibrilTab
+from .overlay_tabs import OverlayTabs
 from .review_tab import SegReviewTab
 from .sarcomere_tab import SarcomereTab
 from .segment_tab import SegmentTab
@@ -54,22 +57,25 @@ def main():
     tab_sarc = SarcomereTab(viewer)
     tabs.addTab(tab_sarc, "Sarcomere")
 
+    tab_myo = MyofibrilTab(viewer)
+    tabs.addTab(tab_myo, "Myofibrils")
+
     review_idx = tabs.indexOf(tab_review)
     sarc_idx = tabs.indexOf(tab_sarc)
+    myo_idx = tabs.indexOf(tab_myo)
 
-    prev_idx = tabs.currentIndex()
+    # The Sarcomere and Myofibril tabs both own a stack of diagnostic overlay
+    # layers and both drop them on the way out. Switching between the two is
+    # therefore a teardown and a build at once, and doing both in one callback
+    # is a Windows access violation inside glDrawArrays -- see
+    # `ui/overlay_tabs.py`, which owns the ordering and the deferral.
+    overlays = OverlayTabs(
+        {sarc_idx: tab_sarc, myo_idx: tab_myo},
+        tabs.currentIndex,
+        lambda fn: QTimer.singleShot(0, fn))
 
     def _on_tab_changed(index):
-        nonlocal prev_idx
-        if index == sarc_idx:
-            tab_sarc.on_shown()
-        elif prev_idx == sarc_idx:
-            # The Sarcomere tab's layers are diagnostic overlays; leaving them
-            # behind would clutter every other tab's Layers panel. Only on the
-            # way out — dropping them on every tab change rebuilt the
-            # scenegraph for nothing.
-            tab_sarc.on_hidden()
-        prev_idx = index
+        overlays.changed(index)
         if index == review_idx:
             # Remove (not just hide) Segmentation-tab layers so the Layers
             # panel only shows [Review] layers while this tab is active.
@@ -98,7 +104,8 @@ def main():
         if d:
             p = Path(d)
             folder_label.setText(str(p))
-            for t in [fret_tab, tab1, tab2, tab_review, tab3, tab_sarc]:
+            for t in [fret_tab, tab1, tab2, tab_review, tab3, tab_sarc,
+                      tab_myo]:
                 t.set_project_dir(p)
             if fret_tab._params_path.exists():
                 fret_tab._load_params()

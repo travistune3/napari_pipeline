@@ -2836,3 +2836,782 @@ had no sensitivity analysis of its own, and neither has `dir_yields`' asymmetry
 lost, and nothing has measured how many those are. And §20.12 is the largest open item on
 this method: until stage 1 preserves z-line elongation, a chain running along a
 z-line and a chain crossing sarcomeres are the same object to this tracer.
+
+---
+
+## 21. An iterative tracer, and what the controls did to it — 2026-08-31
+
+§20 rebuilt stage 2 against Cao's flowchart and left it working but capped:
+median chain length 4, p90 8, and — §20.12 — no way to tell a chain running
+*along* a z-line from one crossing sarcomeres. This section adds a second
+tracer, `napari_pipeline/myofibril.py`, and a tab to drive it, and then runs
+§19.9 / §20.9's instrument at it.
+
+**The headline is a split result and the negative half is the more important
+one.** Growth driven by a chain's own geometry is a modest real gain. The
+lower detection threshold inside a predicted window — the mechanism the design
+was actually built around — **lengthens the clover negative control exactly as
+much as it lengthens actinin** and is off by default because of it.
+
+### 21.1 What the new tracer does differently
+
+Three properties of `sarcomere.trace` motivated it, each measured in §20:
+
+1. **Its gates are flat across sweeps.** A twelve-disk dead-straight chain
+   searches under the same isotropic `[1.2, 2.6] µm` annulus, the same
+   `DIR_TOL_DEG` and the same `DEFAULT_THRESHOLD` as an isolated pair.
+   Evidence a chain has earned buys it nothing.
+2. **`deg[i] >= 2` is irreversible and the sweep is greedy largest-first.**
+   §20.11 measured 28% of chain ends as `'contended'` — cleared every rule,
+   lost to a better partner, no undo.
+3. **Everything is a per-link binary.** No chain-level score exists, so a
+   two-disk coincidence and a fifteen-disk myofibril are the same kind of
+   object to the code.
+
+`trace_iterative` answers them with four phases looped to a fixed point:
+**seed** (`sarcomere.trace` unchanged, keeping chains of ≥ 4 that clear a
+score), **grow** (predict `P_end + k · step · u` from the chain's own TLS axis
+and own median spacing, search an anisotropic window), **contend** (a grower
+beating the owner by a margin takes a disputed disk; the owner splits and its
+fragments survive), **prune** (drop chains below a score; their disks return
+free). A per-disk cap on how often a disk changes hands is what guarantees
+termination, together with a repeated-state check that catches prune and seed
+trading the same chain back and forth.
+
+Seeding deliberately **reuses the audited reciprocal-support test** rather
+than inventing a new rule: §20.9 measured it as the thing that discriminates
+(collagen links 31 → 3 while actinin keeps two thirds), so its four-collinear-
+disk floor is inherited on purpose.
+
+The chain score is `Σ wᵢ·termᵢ / Σ wᵢ` over six terms — length, straightness,
+spacing regularity, agreement with `dir_map`, stage-1 response, and
+perpendicularity to `resp_ang`. A term whose input is missing drops out of
+**both** sums rather than scoring zero: withholding an input must not condemn
+a chain. Every term is a column in the GUI table, so the score is never a
+single unexplained number.
+
+### 21.2 One bug worth recording: a bridge is not an irregular spacing
+
+Found by the synthetic crossing test before any real data was involved. A
+`k > 1` growth link spans whole missing z-disks, and charging its full length
+to the spacing statistic is wrong twice: it inflates the median step, which
+aims the next prediction too far, and it inflates the CV, which is the score
+term that then condemns the chain **for having successfully crossed a gap**.
+Concretely, a three-disk fragment could take a disk back off a seven-disk
+chain. `_Chain.steps` now divides a bridged link by its recovered span.
+
+### 21.3 The controls — `docs/snippets/myofibril_iterative/run_controls.py`
+
+Eight CM images, two per mouse, one absolute threshold (`DEFAULT_THRESHOLD`,
+the value §19.9 calibrated on CM actinin) applied unchanged to all three
+channels. Collagen is here for continuity with §20.9 but is pinned at zero
+links either way and cannot price anything. **Clover is the control that can**
+— §19.9 found it is *not* cleanly rejected.
+
+**With local re-detection on (the design's own mechanism):**
+
+| | actinin | clover | ratio |
+|---|---|---|---|
+| links, `trace` | 4331 | 1195 | 3.6 |
+| links, `trace_iterative` | 9518 | 2741 | **3.5** |
+| median chain length | 4.0 → **11.0** | 4.0 → **11.2** | |
+| z-disks in chains ≥ 8 | 0.276 → **0.884** | 0.029 → **0.883** | |
+| objects created by re-detection | 5332 (+63%) | 1627 (+34%) | |
+
+The stated pass condition — chain length up, link ratio unmoved — **passes**,
+and it is the wrong question. The ratio holds at 3.6 → 3.5 only because both
+sides scale by the same factor, which is precisely what a ratio cannot see.
+By every statistic that is not a ratio, **the negative control becomes
+indistinguishable from the positive**: clover goes from 3% of its z-disks in
+chains of 8+ to 88%, against actinin's 88%.
+
+`fibril_agreement.py` says the same thing from a direction the tracing never
+saw. Trace with `dir_map=None`, then measure the median angle between the
+links made and the independently measured spectral fibril direction (§20.4's
+non-circular test; chance is 45.0°, Cao's rules 36.2°, + reciprocal 27.7°):
+
+| tracer | links scored | median angle |
+|---|---|---|
+| `trace` | 533 | **32.3°** |
+| `trace_iterative`, re-detection **on** | 1072 | **36.1°** |
+| `trace_iterative`, re-detection **off** | 507 | **32.0°** |
+
+The links got **worse**, back towards the chance line, while there were twice
+as many of them — and with re-detection off the number is held exactly
+(32.3° → 32.0°). So the degradation is not a property of growth, contention or
+the score. It belongs to that one mechanism, and only to it.
+
+**With local re-detection off**, same eight images:
+
+| | actinin | clover | ratio |
+|---|---|---|---|
+| links, `trace` | 4331 | 1195 | 3.6 |
+| links, `trace_iterative` | 4022 | 1043 | **3.9** |
+| chains | 1046 → 795 | 358 → 237 | |
+| median chain length | 4.0 → **5.0** | 4.0 → 5.0 | |
+| z-disks in chains ≥ 8 | 0.276 → **0.336** | 0.029 → **0.094** | |
+
+This is an honest, modest gain. **Fewer** links and fewer chains for a longer
+median: the growth and contention phases are consolidating fragments rather
+than adding material, which is what §20.11's 28%-contended finding predicted
+would be available. The specificity ratio improves slightly, 3.6 → 3.9.
+
+It is not unambiguous. Clover's z-disks-in-chains-≥8 rises by a factor of 3.2
+against actinin's 1.2, off a much smaller base. The absolute separation is
+still wide (0.336 against 0.094) but the *relative* movement favours the
+control, and that has not been explained.
+
+**So `grow_redetect` defaults to `False`.** The capability is kept, and the
+slider carries the numbers above, because the mechanism is worth being able to
+see and the result is worth being able to reproduce. This is §19.9's finding
+arriving from the other side: a threshold that adapts to its input passes
+structure wherever there is any, and the window being small and conditioned on
+evidence the chain had already earned **did not save it**.
+
+### 21.4 §19.5's circularity is not improved
+
+`gate_sweep.py`, five gates, four images, chain-derived sarcomere length
+regressed on the midpoint of the distance gate:
+
+| tracer | slope |
+|---|---|
+| `trace` | +0.450 |
+| `trace_iterative`, re-detection **on** | +0.458 |
+| `trace_iterative`, re-detection **off** (the default) | +0.440 |
+
+The hypothesis was that predicting from a chain's own median spacing rather
+than from the gate would loosen the dependence. It did not — 0.450 → 0.440 is
+nothing. On reflection that is not surprising: the chain's own spacing is
+*initialised* from a seed the gate produced, so growth inherits the gate's
+midpoint rather than escaping it. Nothing short of seeding differently can
+move this. **§19.5 stands unchanged — quote `patch_maps`, never a chain
+length.**
+
+### 21.5 `resp_ang` — still unmeasured, still weight zero
+
+`sarcomere.stage1` has returned a per-pixel ridge orientation since §20.12 and
+nothing has ever consumed it. It bears directly on §20.12's open problem:
+`dir_map` is single-valued per 64-px patch and cannot separate a chain running
+*along* a z-line from one crossing sarcomeres, while `resp_ang` is per-pixel
+and measures the z-line's own long axis. It is **not** the structure tensor
+§20.11 rejected at chance; it is a different estimator.
+
+The `perp` score term is built on it and ships at **weight 0**. The first run
+compared it against the annulus rows, which is confounded: `perp` needs a
+per-pixel angle, the annulus has none, so raising the weight forces the hybrid
+filter *and* a different threshold. Run at **matched stage 1** — hybrid,
+re-detection off, eight images — so that the only difference is the weight:
+
+| | actinin z-disks in chains ≥ 8 | clover | actinin:clover links |
+|---|---|---|---|
+| `perp` weight 0 | 0.271 → **0.353** | 0.051 → 0.120 | 3.6 → 3.7 |
+| `perp` weight 1.0 | 0.271 → **0.336** | 0.051 → 0.120 | 3.6 → 3.7 |
+
+**It does nothing.** The negative control is identical to three decimal places
+and the specificity ratio does not move; the only effect is to cost the
+positive channel a little (0.353 → 0.336). So the term is measured, and the
+answer is that this estimator does not separate what §20.12 needs separated —
+at least not as a chain-averaged score term, which may be the wrong way to ask
+it. **The weight stays at zero**, and the tab's slider carries this result.
+
+### 21.6 The tab
+
+`napari_pipeline/ui/myofibril_tab.py`, registered as **Myofibrils**. Read-only
+and exploratory, like the Sarcomere tab: it reads a `*_segmented.tiff` and
+writes nothing.
+
+The design brief was no black boxes, and the layout is what that means: every
+parameter is a named slider with a caption saying what moving it costs; every
+intermediate is a layer, `resp_ang` included; the chain table carries every
+score term separately; and the iteration timeline scrubs the recorded history
+and **recomputes nothing**, so what is on screen is what the tracer did rather
+than a re-run that might land elsewhere.
+
+The layer that earns its place is stage **S5**: **every** search window is
+drawn as a rectangle oriented to the chain axis, at the size it was searched
+over, coloured by the reason the tracer gave up there — `no_candidate`,
+`across`, `along`, `bend`, `direction`, `claimed`, `contend_lost`. The
+layer-list checkboxes are the filter. This is the first thing in the codebase
+that answers "why did this chain stop *here*" for a specific chain end rather
+than in aggregate.
+
+The five napari layer helpers the two tabs share (`set_data`, `ensure_image`,
+`ensure_points`, `ensure_paths`, `ensure_labels`, `ensure_vectors`,
+`edge_colors`) moved out of `SarcomereTab` into `ui/layers.py` rather than
+being copied; `tests/test_sarcomere_layers.py` passes unedited across the
+move, which is what says the delegation is behaviour-identical. Widening a
+bare RGBA tuple now happens for Points as well as Shapes — the real-napari
+test in `tests/test_myofibril_layers.py` caught that on the first run, which
+is the third time that particular napari behaviour has bitten.
+
+### 21.6b The crash the second tab caused, and the one it hid
+
+Reported immediately on using the Myofibrils tab and then switching to
+Sarcomere to compare: the §20-era access violation, back.
+
+```
+OSError: exception: access violation reading 0x000000000000001C
+  ... vispy/gloo/glir.py in GlirProgram.draw -> gl.glDrawArrays
+```
+
+**Cause: a loop that visited the arriving tab before the leaving one.** Both
+tabs own about twenty overlay layers and both drop them on the way out, so
+switching *between* them is a teardown and a build at the same moment — and
+`_on_tab_changed` iterated `((sarc_idx, tab_sarc), (myo_idx, tab_myo))`, so
+going Myofibrils → Sarcomere called `on_shown` first and `on_hidden` second.
+Twenty layers built and twenty-five destroyed, in that order, inside one Qt
+callback. This is the same failure `ui/layers.py`'s update-in-place helpers
+exist to prevent, one level up: they stopped a *single* tab rebuilding its own
+scenegraph on re-run, and nothing stopped *two* tabs rebuilding each other's
+on a tab change.
+
+The hand-off now lives in `ui/overlay_tabs.py` and enforces two rules, because
+ordering alone is not sufficient — what crashes is a paint landing on visuals
+freed earlier in the same callback:
+
+1. the tab being left tears down **before** the arriving tab builds;
+2. the two are each deferred to **a turn of their own**, so Qt paints a
+   consistent scene between them.
+
+A deferred build re-checks that its tab is still current, so flicking through
+the tabs cannot leak layers into another tab's panel.
+`tests/test_overlay_tabs.py` pins both rules without Qt, including the
+invariant stated directly: no tab is ever shown and hidden in the same turn.
+
+**And a second defect found while looking at it.** The "Released links" layer
+was drawing `P[[o, o]]` — the disputed disk against itself — because `Step`
+recorded only which disk changed hands, not which link was cut. A zero-length
+path is degenerate geometry for a Shapes layer as well as showing nothing.
+`released` now carries `(chain, obj, neighbour, to_chain)`, one entry per
+**link broken** rather than per disk: an interior disk splits its chain and so
+breaks two.
+
+### 21.8 `fibril_direction` cannot tell a striation from a packing lattice
+
+Reported from the GUI, with coordinates: on `20240403_1819_1819_2_CM_CS1`
+around `[534 545]` three or four myofibrils run up-down, and the tracer draws
+chains left-right across them. Chased at that spot rather than in aggregate.
+
+The chain is real and `dir_map` **endorses** it:
+
+```
+n=10  centre=(534.5, 469.4)  axis= 26.6 left-right  dir_map= 16.7  |axis-dir|=  9.9
+```
+
+The map is not failing to veto the chain; it agrees with it to within 10°. Over
+that whole region the map reads a median 22.6° — near-horizontal — while the
+myofibrils there run up-down.
+
+**Why.** Where several myofibrils run in parallel, their *lateral* spacing
+also lands in the 1.4–2.4 µm band `fibril_direction` searches. The patch
+spectrum then carries two peaks tens of degrees apart — the striation *along*
+the fibrils and the packing *across* them — and the function takes a bare
+argmax, returning whichever is larger with no indication the question was
+close. The top peaks of three patches in that region:
+
+| patch | argmax | strongest rival ≥45° away |
+|---|---|---|
+| (534,545) | 24.6 @ **85°**, λ 1.91 µm | 24.4 @ **17°**, λ 2.21 µm |
+| (500,500) | 19.0 @ **27°**, λ 2.06 µm | 18.3 @ **85°**, λ 2.09 µm |
+| (466,476) | 55.0 @ 23°, λ 1.77 µm | 8.8 @ 80°, λ 1.89 µm |
+
+At (534,545) the spectrum is **right** — 85° is up-down, at the sarcomere
+length — and loses to a horizontal rival by 1%. At (500,500) 4% of prominence
+decides a 58° question. Over the image, of 115 in-cell patches carrying two
+in-band peaks at least 45° apart, **18% had the two within 15% of each other.**
+
+Worse at (534,545): the correct peak's prominence is 24.6, **below
+`DIR_PROM_MIN` = 26.0**, so the map reports nothing and the tracer runs
+unconstrained. The gate calibrated against a 1/f null in §20.8 is discarding
+the right answer here.
+
+**The fix, and it is not the obvious one.** The z-disks are elongated *across*
+the fibril, so the fibril axis is the local ridge angle plus 90° — and a
+Hessian eigenvector per pixel is an independent measurement from a patch
+spectrum, so using one to choose between two peaks of the other is not
+circular. On those 115 patches the ridge angle sits a median **14.6°** from
+the argmax and **56.8°** from its rival: it corroborates the spectrum 77% of
+the time and overrules it in the 23% where the spectrum was contested.
+
+Note how much stronger this is than §21.5's use of the same signal. Scoring a
+whole chain by `resp_ang` measured at AUC 0.669 and was rejected; *choosing
+between two stated hypotheses 45° apart* is a far easier question, and the
+same signal answers it cleanly. **A weak classifier can be a good
+tie-breaker.**
+
+`fibril_direction` gains `resp_ang` / `resp` parameters, defaulting to
+``None``, so the audited path is **bit-identical** unless they are passed.
+
+### 21.9 Noise at the ends, measured
+
+The second half of the same report. Growth had no response floor at all, so a
+chain could be extended onto anything the geometry allowed. Measured on CM
+actinin, comparing the stage-1 response at a chain's end object with the
+median over its interior: **23% of ends sit below 0.7× and 5% below 0.5×** —
+identically for `trace` (0.226 / 0.044) and `trace_iterative` (0.231 / 0.054).
+
+`grow_resp_frac` (default 0.5) is a **relative** floor on purpose: an absolute
+one is the global threshold again, and a dim myofibril is still a myofibril,
+while a chain end much weaker than the rest of itself is not.
+
+### 21.10 Both symptoms are *seeded*, not grown — and what actually fixes them
+
+The two fixes above were then measured at the chain level, and **neither moved
+anything**:
+
+| | perpendicular share | ends < 0.7× |
+|---|---|---|
+| baseline | 27.7% | 0.231 |
+| + §21.8 tie-break | 28.2% | 0.233 |
+| + §21.9 response floor | 28.2% | 0.228 |
+
+The reason is the same for both, and it was in §21.3's data all along:
+**growth accepts only 0.6% of the windows it opens** (51 accepted of 8120 on a
+representative image), so the output is dominated by what `sarcomere.trace`
+seeded. Seed chains are 31.6% perpendicular and final chains 28.9% — the
+tracer inherits the problem and neither causes nor cures it. A growth-side
+floor cannot reach a seed-side end, and a `dir_map` fix cannot reach the
+**67% of chains for which `dir_map` has no opinion at all.**
+
+So the fix is not in stage 2, exactly as §20.12 said: *"Tracer tuning will not
+move it; a stage 1 that preserves elongation (a ridge filter rather than an
+annulus) is the next real step."* Tested, 4 CM images, chains judged against
+the same tie-broken direction map in every row:
+
+| stage 1 | objects | round | **perpendicular share** | aligned chains |
+|---|---|---|---|---|
+| annulus | 4684 | 82.1% | **28.2%** | 84 |
+| ridge | 3988 | 61.4% | 20.9% | 68 |
+| **hybrid** | 4739 | 72.1% | **18.9%** | 86 |
+
+**The hybrid cuts cross-fibril chains by a third at the same object yield and
+the same number of aligned chains.** The ridge alone does nearly as well but
+loses 15% of the objects and a fifth of the correct chains, because it has no
+periodicity gate. §20.9's specificity is not paid for it either: the hybrid
+run in §21.5's table gives an actinin:clover ratio of 3.6 → 3.7 against the
+annulus's 3.6 → 3.9, and a *better* z-disks-in-chains-≥8 (0.353 against
+0.336).
+
+**The Myofibrils tab therefore defaults to the hybrid filter**, the one place
+it departs from the Sarcomere tab — which keeps the annulus, because §19 and
+§20 are measured on it and `DEFAULT_THRESHOLD` is the number §19.9 calibrated
+for it.
+
+Caveats, stated plainly. This is 4 images and one reported region; the effect
+is large and was predicted in advance by §20.12, which is why it is acted on,
+but it is not a calibration. `RIDGE_DEFAULT_THRESHOLD` remains "a declared
+operating point, not an optimum" — it was chosen to pass the same fraction of
+pixels the annulus passes, and nothing has optimised it. And 18.9% is not 0:
+**roughly one chain in five that the spectrum can judge still runs across the
+fibrils rather than along them**, and the two thirds it cannot judge are
+unmeasured.
+
+### 21.12 `dir_yields` disarms itself exactly where a chain is wrong
+
+§21.10 concluded that the hybrid filter was the fix and recommended switching
+to it. **The reporter was already using the hybrid filter.** So the
+recommendation was moot, and the spot diagnosis in §21.8 — run on the annulus
+— was not describing the configuration in use. Redone under the hybrid, a
+second mechanism appears, and it is the larger one.
+
+`sarcomere.trace`'s ``dir_yields`` (§20.14) lets the spectral direction map be
+**overruled** at an end whose chain disagrees with it:
+
+```python
+def disowned(a, b, fibril):
+    ax = arm_axis(a, b)
+    return np.isfinite(ax) and _axis_diff(ax, fibril) > dir_tol
+```
+
+§20.14 introduced this for a good reason and measured its benefit: where two
+myofibrils cross, the patch spectrum names whichever dominates and the other's
+links are refused, so the chain ends at the crossing — 9% of all chain ends.
+
+But the condition it overrules on is *"the chain disagrees with the map"*, and
+that is also the signature of **a chain running the wrong way**. A chain
+crossing a bundle of parallel myofibrils disagrees with the local direction by
+~70° at every step, so at every step it disarms the one rule that would stop
+it. **The more wrong a chain is, the more readily the map yields to it.**
+§20.14 measured what `dir_yields` recovers; nothing measured what it lets in,
+because there was no instrument for cross-fibril chains until §21.10 built one.
+
+Four CM images, hybrid stage 1, chains judged against the tie-broken map:
+
+| configuration | chains | aligned | perpendicular | cross-fibril share |
+|---|---|---|---|---|
+| as shipped | 443 | 84 | 20 | **19.2%** |
+| + §21.8 tie-break | 442 | 86 | 20 | 18.9% |
+| + `dir_yields=False` at seed | 444 | 92 | 7 | **7.1%** |
+| **+ both** | 443 | **97** | 5 | **4.9%** |
+
+Cross-fibril chains fall by a factor of four, and the **aligned chains rise,
+84 → 97** — this is not merely deleting chains, it is freeing z-disks from
+bogus ones so the right chains can claim them. The cost is 2.6% of the links
+(2211 → 2154) and z-disks in chains ≥ 8 from 0.355 to 0.336.
+
+Note that the tie-break, worth 0.3 points on its own, is worth 2.2 more once
+`dir_yields` is off. That is the expected interaction: with the map able to
+veto again, whether the map is *correct* starts to matter.
+
+**And the negative control does not pay for it.** §19.9/§20.9's instrument,
+8 images, hybrid stage 1, the configuration actually in use:
+
+| | actinin links | clover links | ratio | actinin ≥8 | clover ≥8 |
+|---|---|---|---|---|---|
+| as shipped | 4053 | 1092 | **3.71** | 0.348 | 0.120 |
+| tie-break + `dir_yields=False` | 3962 | 1070 | **3.70** | **0.360** | 0.125 |
+
+Collagen is at 0 links either way. The specificity ratio is unmoved (3.71 →
+3.70) and the positive channel's z-disks-in-chains-≥8 *improves* (0.348 →
+0.360) despite 2% fewer links — the links it drops are worse than the ones it
+keeps. Clover's own statistic rises proportionally with actinin's rather than
+faster, which is the pattern §21.3 says to check for.
+
+`myofibril.SEED_DIR_YIELDS` is therefore **False**, against
+`sarcomere.trace`'s own default of True, which is **unchanged** — §20.14's
+measurement stands for the tracer it was made on, and `seed_kw` overrides
+either way.
+
+This does not resolve §20.14's original problem: a real myofibril crossing a
+patch another fibril dominates is again cut in two, which is what the 2.6% of
+lost links are. Doing better needs a direction map that can hold two modes per
+patch, which §20.11 costed and rejected — on a measurement made before there
+was any way to see what the single-mode map was costing on the other side.
+
+### 21.14 Masking order, and a falsified prediction about bleed-through
+
+Two questions asked of the Myofibrils tab that it could not answer, because it
+had no control for the second one at all — an omission against the Sarcomere
+tab, now fixed.
+
+**Masking before the filter — the stated reason is right, and here is the
+size of it.** `zline_mask` filters the whole frame and ANDs the cell mask in
+at *threshold* time. The reason given is that masking first puts a step edge
+at the cell boundary, whose spectrum is broadband and lands inside the
+annulus — the same argument that makes `bandpass` mirror-pad rather than
+zero-pad. Never measured until now. The diagnostic is not the object count, it
+is the distance from each object to the mask edge:
+
+| filter | mask applied | objects | **within 5 px of the boundary** | chains |
+|---|---|---|---|---|
+| annulus | at threshold | 4684 | **3.1%** | 587 |
+| annulus | before, mean fill | 4756 | 3.0% | 599 |
+| annulus | before, zeroed | 4803 | **6.3%** | 615 |
+| hybrid | at threshold | 4739 | **3.4%** | 610 |
+| hybrid | before, mean fill | 4797 | 3.1% | 641 |
+| hybrid | before, zeroed | 4870 | **6.6%** | 644 |
+
+Zeroing before the filter **doubles the boundary population** on all three
+filters — the edge-artifact signature exactly, and it is an artifact of the
+analysis rather than a feature of the specimen. Filling with the in-cell mean
+instead avoids it, because the step is then as small as it can be made without
+inpainting; it still shifts the object count ~1.5%, via the contrast stretch
+(see below). Scale, honestly: the total inflation is 2.5–3.1%, concentrated at
+the rim. Real, in the predicted direction, and not a catastrophe.
+
+**Collagen bleed-through — the prediction on record is wrong in both halves.**
+`sarcomere_tab` carried this, untested, and it became load-bearing the moment
+§21.10 made the hybrid the default:
+
+> subtracting it changes the *annulus* result by essentially nothing, because
+> the annulus discards everything coarser than 2.6 µm and bleed-through is a
+> smooth low-frequency background. **It should matter for the ridge, which is
+> not band-limited.**
+
+At each method's own threshold:
+
+| filter | suppression | links | vs none |
+|---|---|---|---|
+| annulus | 2-D alpha (α = 0.129) | 2595 | **+4.8%** |
+| ridge | 2-D alpha | 2004 | **+5.3%** |
+| hybrid | 2-D alpha | 2598 | +3.7% |
+| annulus | collagen-guided | 2484 | +0.4% |
+| ridge | collagen-guided | 1898 | −0.3% |
+| hybrid | collagen-guided | 2534 | +1.1% |
+
+The annulus is **not** immune — it moves as much as the ridge. And the split
+is not between filters at all, it is between *methods*: the one that changes
+the image histogram moves the result and the one that does not, does not.
+
+Which is the tell. `_stretch` maps [p0.3, p99.7] → [0,1] **over the whole
+frame**, so anything that shifts the histogram rescales what a fixed threshold
+means. `clip(img − α·collagen, 0, None)` lowers p99.7 by 1.7–3.3%, dropping
+the threshold from 3565 to 3446 raw counts on one image — and the object count
+rose 2.9%, tracking it. `_collagen_guided_suppress` touches only high-collagen
+/ low-actinin pixels, leaves p99.7 **identical**, and changes nothing.
+
+Settled by the codebase's own idiom — *compare at matched output, never at
+each method's own number*, the rule that set `RIDGE_DEFAULT_THRESHOLD`. Each
+variant re-thresholded to pass the same 7.21% of in-cell pixels:
+
+| filter | suppression | tuned thr | objects | links | vs none |
+|---|---|---|---|---|---|
+| annulus | none | 0.1278 | 4466 | 2290 | — |
+| annulus | 2-D alpha | 0.1302 | 4473 | 2280 | **−0.4%** |
+| annulus | collagen-guided | 0.1282 | 4475 | 2270 | **−0.9%** |
+| hybrid | none | 0.1093 | 4101 | 2014 | — |
+| hybrid | 2-D alpha | 0.1115 | 4097 | 2011 | **−0.1%** |
+| hybrid | collagen-guided | 0.1095 | 4103 | 2013 | **−0.0%** |
+
+**Collagen bleed-through does not affect z-line detection, by either filter.**
+The whole apparent effect was the contrast stretch. Not because the annulus is
+band-limited — that explanation is dead — but because neither filter keys on
+what bleed-through contributes, and the stretch normalises away the amplitude
+change it makes.
+
+The suppression control is now on the Myofibrils tab as well, reusing
+`projection`'s functions rather than a second implementation, and reporting
+the fitted alpha. It is kept, at "None", because the bleed-through is real and
+a reader will reasonably ask; the control is how they see for themselves.
+
+**The general lesson, which has now cost three separate findings in §21:** a
+threshold expressed in stretched units is only as stable as the histogram the
+stretch is computed from. Any preprocessing that shifts the frame's
+percentiles silently re-tunes every downstream gate. Compare at matched
+output.
+
+### 21.15 Still open
+
+* **§20.12 is now partly addressed and still the ceiling.** §21.10 measured
+  the hybrid filter at 18.9% cross-fibril chains against the annulus's 28.2%,
+  which is the first thing to move that number — but one chain in five still
+  runs the wrong way, and the two thirds of chains `dir_map` cannot judge are
+  unmeasured. The hybrid's threshold has never been calibrated the way §19.9
+  calibrated the annulus's, and doing that properly would mean re-running
+  §19.9's negative controls against it.
+* **A seed-side filter for cross-fibril chains.** §21.12 got the share to
+  4.9% by letting the map veto again, but that only reaches the third of
+  chains `dir_map` can judge. The other two thirds are unmeasured, and a
+  signal that works where the map is silent is still missing — `resp_ang`
+  alone is too weak for it (AUC 0.669, §21.5).
+* **The contrast stretch is computed over the whole frame, not the mask.**
+  §21.14 shows this is what made bleed-through suppression *look* like a 5%
+  gain. Nothing has asked whether computing `_stretch` inside the cell mask
+  would be better — it would make the threshold independent of how much
+  background is in frame, which varies between images, but it would also
+  invalidate `DEFAULT_THRESHOLD` and every §19.9 number.
+* **A two-mode direction map.** §21.12's cost is §20.14's problem returning:
+  a real myofibril crossing a dominated patch is cut in two again. §20.11
+  costed a multi-modal map and rejected it, but that was measured before
+  anything could see what the single-mode map was costing on the other side.
+  Worth re-costing.
+* **Why clover's chain-length statistics rise proportionally faster than
+  actinin's**, even with re-detection off. The absolute separation is wide and
+  the relative movement is not; nothing here explains that.
+* **`perp` at matched stage 1** — §21.5. One run, not yet made the basis of
+  the recommendation.
+* **Chain merging.** Two chains growing into each other contend for a disk;
+  they never merge. Whether that costs anything is unmeasured.
+* **A myofibril whose *seed* falls in a patch another fibril dominates** is
+  still lost (§20.14's open case), and seeding is unchanged here.
+* None of this is in `batch.py` or `METRIC_REGISTRY`, and at 4 CM mice a
+  genotype contrast is unpowered regardless.
+
+
+---
+
+## 22. O1 diagnosed — the ECM class is untrained in the faint band — 2026-08-31
+
+Prompted by a question about correlating vinculin adhesions with the ECM.
+`cells.csv` reports a median per-cell `ecm_coverage` of **0.025**, with a lower
+quartile of 0.0007: half the cells register essentially no matrix beneath
+them, in a CDM experiment where every cell was plated onto matrix.
+
+**First, a false alarm, recorded because the mistake is easy to repeat.** That
+0.025 was initially compared against a *pooled, area-weighted* ECM fraction
+over in-cell pixels (0.13-0.22) and reported as a ~10x discrepancy. It is not:
+recomputing `ecm_coverage` per cell instance from the shipped stacks
+reproduces the CSV to four decimals (0.0251, IQR 0.0007-0.1272, n=222 both
+ways). A median over 222 cell instances and an area-weighted fraction over
+pixels are different statistics, and this distribution is severely skewed
+(median 0.025, mean 0.116). **All 30 registry metrics are present in the
+shipped CSVs**; what `batch_params.json` lacks is only the provenance stamp
+(`git_sha`, `classifier_version`, `classifier_sha256`), because that run
+predates §14. The CSVs are not stale in content.
+
+**Second, the framing "the ECM mask fails under cells" was wrong**, and the
+code says why: `ECM — collagen features (56)`. The ECM class is an independent
+binary RF that sees **only the collagen channel** and has no knowledge of where
+cells are. It cannot "fail under cells"; it can only respond to collagen
+features.
+
+So the question is whether less ECM is predicted under cells because the
+collagen signal is weaker there, or because the classifier does not fire on
+collagen it would recognise elsewhere. Conditioning on collagen intensity
+separates them. Over all 41 CM images, per-image 1-99 percentile normalised:
+
+* **the collagen signal is not weaker under cells** — median 0.029 inside
+  against 0.023 outside, marginally *higher* inside;
+
+| collagen bin | P(ECM) inside cells | P(ECM) outside |
+|---|---|---|
+| 0.0-0.1 | **0.018** | **0.069** |
+| 0.1-0.2 | **0.350** | **0.688** |
+| 0.2-0.3 | 0.821 | 0.905 |
+| 0.3-0.4 | 0.963 | 0.979 |
+| >= 0.4 | 0.99-1.00 | 1.00 |
+
+**Above ~0.3 the two curves agree — there is no inside/outside bias where the
+signal is unambiguous.** The entire gap sits in the faint band, and that is
+where the area is: **9.6M of ~11.3M in-cell pixels fall in the bottom bin.**
+
+**Third, the cause, from the annotations the model carries.** Collagen
+intensity at the ECM *positive* examples, three annotated volumes:
+
+| volume | p5 | median | p95 | positives in the faint band (<0.2) |
+|---|---|---|---|---|
+| 1 | 0.347 | 0.624 | 0.972 | **0.4%** |
+| 2 | 0.186 | 0.457 | 1.000 | **6.0%** |
+| 3 | 0.305 | 0.540 | 0.821 | **1.1%** |
+
+ECM *negatives* sit at median collagen 0.008-0.017 — empty background. So the
+training set is **bright collagen against near-zero background, with the faint
+band 0.1-0.3 almost entirely unlabelled.** The classifier was never taught
+what to do there; its behaviour in that regime is extrapolation from the
+texture features, which have up to ~20 um of spatial support and therefore see
+a genuinely different neighbourhood under a cell than in open matrix.
+
+That is the whole effect. **O1 is not a mask that fails under cells; it is a
+class that is untrained in the intensity band where most of the under-cell
+area lives.** The annotator did paint some ECM under cells (5.2%, 11.5%, 6.9%
+of ECM positives are also cell-positive), so the gap is in *intensity*
+coverage, not in *location* coverage.
+
+**The fix is a targeted annotation session, not a re-architecture.** Paint ECM
+positives *and* negatives in the faint band, particularly under cells, and
+retrain. It is falsifiable: after retraining, re-run the P(ECM | collagen)
+table above and the inside/outside gap in the bottom two bins should close. If
+it does not, the texture features genuinely cannot separate faint matrix from
+faint background and the problem is a feature problem.
+
+**Not** more dimensions. Every adhesion-ECM metric is a local co-localisation
+on co-registered 2-D projections; a 3-D port would cost ~56 GB, a forced
+retrain, 3-D annotation, and would make 7 of 30 metrics incomparable with this
+entire audit, for no gain on this question. The CM stacks are also truncated
+in z (8/8 checked do not return to baseline at either end, 24-54% of peak at
+the bottom slice), so 3-D morphometry would be computed on clipped objects
+with an image-dependent bias.
+
+
+---
+
+## 23. Adhesions against sarcomeres — reconnaissance, and a z-range limit — 2026-08-31
+
+Asked whether individual vinculin adhesions can be correlated with sarcomeres
+and myofibrils. Recorded here rather than in a snippet README because
+`docs/snippets/*/` is untracked by design and this is the reasoning, not the
+output. Scripts: `docs/snippets/adhesion_sarcomere/`.
+
+### 23.1 The question is well-posed and the length scale already matches
+
+Samarel, *Am J Physiol Heart Circ Physiol* **289**:H2291 (2005): a
+**costamere** is a vinculin-containing rib-like band encircling the myocyte
+perpendicular to its long axis, and costameres **flank the Z lines**. Danowski
+et al. measured the substrate wrinkles they produce at **1.8-2.0 um apart,
+coinciding with the alpha-actinin-containing Z discs** — against this
+dataset's independently measured **1.84 um** (§19.2). Samarel's own caveat
+matters too: in *cultured* myocytes adhesions first remodel into conventional
+focal adhesions, and only cells that retain contractile activity reassemble
+them "in register with overlying Z discs", so both populations coexist.
+
+Everything needed is already co-registered in one file — actinin (3), cell
+labels (4), force (5), adhesion labels (6) — so there is no cross-modality
+registration step, normally the hard part.
+
+### 23.2 The segmented adhesions are peripheral, and a naive null lies about it
+
+The adhesion class is segmented from **clover alone** (`pixel_classifier`:
+"Adhesion — clover/donor features (56) — clover is mandatory, no fallback"),
+so "adhesions" and "the vinculin channel" are the same information.
+
+Adhesions sit a median **~1 um** from the cell edge; detected z-lines sit
+**5-12 um** inside. Against a *uniform* in-cell null that reads as adhesions
+avoiding z-lines by 1.44x. Against an **edge-matched** null — each null point
+drawn from in-cell pixels whose distance to the boundary matches that
+adhesion's — the effect **disappears entirely, ratio 0.98**.
+
+**The 1.44 was cell geometry and nothing else.** Any spatial test here needs an
+edge-matched or rotation-preserving null; a uniform one will manufacture a
+result on data that has no association at all.
+
+### 23.3 At the channel level there IS an in-register signal — and it is not clean
+
+Asked of the channel rather than the segmentation: bandpass both, correlate
+patch by patch where actinin has real periodicity, null = the same actinin
+patch against clover from elsewhere in the same image (n = 82 patches).
+
+| channel vs actinin | in-register r | null r | frac r>0 |
+|---|---|---|---|
+| clover (VinTS donor) | **+0.263** | -0.006 | 0.988 |
+| FRET | +0.304 | -0.012 | 0.988 |
+| **ruby (VinTS acceptor)** | **+0.532** | -0.008 | **1.000** |
+| collagen (unrelated stain) | +0.106 | -0.000 | 0.890 |
+
+Mann-Whitney p = 4e-26 for clover. **But it is not yet costameres.** VinTS is
+Clover-(GGSGGS)7-mRuby2, *one polypeptide*, so clover and ruby image the
+identical vinculin distribution and any biological correlation with actinin
+must be equal for both. Ruby is **twice** clover. That gap cannot be vinculin
+— it is optical crosstalk, or regression dilution from the quenched donor's
+worse SNR. Collagen correlating at +0.106 shows a baseline "everything
+correlates inside a dense cell" floor on top of that.
+
+**Consequence for the negative control.** §19.9, §20.9, §20.15 and all of §21
+use **clover as the negative control** for sarcomere detection, and §19.9
+records that it "is not cleanly rejected" as a specificity failure. If
+vinculin is genuinely costameric, part of that is a **true positive**, and the
+actinin:clover ratio is not a clean specificity measure. **Collagen** (0.0% of
+patches above the periodicity null, 0 links in every §21 table) is the clean
+negative. This does *not* overturn §21.3's "growth is eating noise", which
+rests on `fibril_agreement.py` and involves clover nowhere.
+
+### 23.4 The z-range is the limit, and it rules out more than this question
+
+The test that separates costameres from crosstalk is **depth** — costameres
+are at the cell-substrate interface, crosstalk is proportional at every slice.
+z-step is **0.3 um**, so sampling is ample (1.67x anisotropy; 6.1 axial
+samples per sarcomere; a 1 um ventral slab is ~3 slices).
+
+**The stacks do not contain the cells.** Checking whether the actinin profile
+returns to baseline at both ends:
+
+| image | nz | depth | end/peak low | end/peak high |
+|---|---|---|---|---|
+| 1819_CS1 | 11 | 3.3 um | 0.40 | 0.77 |
+| 1819_CS2 | 16 | 4.8 um | 0.54 | 0.65 |
+| 1819_CS3 | 30 | 9.0 um | 0.14 | 0.74 |
+| 1820_CS1 | 12 | 3.6 um | 0.34 | 0.66 |
+| 1914_CS1 | 14 | 4.2 um | 0.27 | 0.56 |
+
+**8 of 8 truncated** — 24-54% of peak at the bottom slice, 34-80% at the top.
+The acquired range is a slab through the middle of the specimen, so the first
+slice is not the cell bottom and "ventral" is an arbitrary plane. It also
+defeats identifying the substrate from the collagen channel, which peaks
+mid-stack for the same reason.
+
+Three things follow. The costamere/crosstalk question **cannot be settled from
+these stacks** — it needs acquisition that starts below cell contact (or TIRF,
+whose ~100 nm evanescent field is the costamere plane). The per-slice
+asymmetry observed (r = 0.218 vs 0.098 at matched actinin brightness) is
+**confounded**, because the two ends are not comparable positions. And **3-D
+morphometry is ruled out**: every volume and 3-D shape metric would be
+computed on a clipped object, clipped by a different amount in each image
+(0.14 to 0.54 at the bottom alone).
+
+### 23.5 And the coverslip is the wrong interface anyway
+
+The costamere framing targets the cell-**substrate** interface. The biology of
+this experiment is the adhesion's interaction with the **ECM**, and the cells
+sit on a cell-derived matrix — a 3-D fibrillar network, not a flat coating.
+
+**That analysis already exists and is not exploratory.** Eight of the 30 live
+metrics measure it per cell and per adhesion: `Adhesion Dist to ECM`,
+`Adhesion ECM Embedding`, `Mean Force On ECM`, `Force Direction vs ECM`,
+`Adhesion-Matrix Angle Deviation`, `Cell ECM Coverage`,
+`Adhesion Orientation Agreement`, `adhesions_on_ecm_frac`. They are local
+co-localisations on co-registered 2-D projections, so §23.4's truncation does
+not bite them, and **a 3-D port would gain nothing on the question that
+matters** while costing ~56 GB, a forced retrain, 3-D annotation, and the
+comparability of 7 of the 30 metrics with this entire audit.
+
+What limits them is the ECM mask — **§22**. Read it before using any
+adhesion-ECM number.

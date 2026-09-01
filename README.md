@@ -75,6 +75,8 @@ napari_pipeline/         the package
     pixel_classifier.py  random-forest ECM/cell/adhesion classifier
     analysis.py          per-cell/adhesion/image metrics + metric registry
     batch.py             batch processing, file scanning, manifests
+    sarcomere.py         EXPLORATORY z-line detection + myofibril tracing
+    myofibril.py         EXPLORATORY iterative myofibril tracer (stage 2)
     ui/                  the napari application, one module per tab
     Fret_LUT/            FRET force lookup table
 project_template/        the project-folder layout, with no image data
@@ -167,12 +169,25 @@ spurious third arm.
   simply sensor bleed-through: extracellular material fluorescing in that band
   would look the same, and three spatial tests favour real structure. See
   AUDIT O1.) A genuine matrix stain is the only real fix.
-- **15 metrics have been retired** because measurement showed they cannot
-  support a conclusion — some are near-constant on this data, some are invalid
-  instruments (skeleton-based fibre widths report ~7 µm for fibrils that are
-  0.1–1 µm). They are still computed and still written to the CSVs, but are
-  excluded from the ranking table and the multiple-testing family, and each
-  carries its reason. See AUDIT §12; the list is `analysis.RETIRED_METRICS`.
+- **ECM under cells is under-detected, and AUDIT §22 says why.** The ECM class
+  is an RF on collagen features alone. Above ~0.3 normalised collagen it fires
+  identically inside and outside cells; the entire deficit is in the faint
+  band, where **9.6M of 11.3M in-cell pixels sit** — and the training set is
+  bright collagen against near-empty background, with 0.1–0.3 essentially
+  unlabelled. Median per-cell `ecm_coverage` is **0.025** as a result. Any
+  adhesion–ECM number inherits this; read §22 first.
+- **15 metrics were deleted on 2026-08-27** because measurement showed they
+  cannot support a conclusion — five were degenerate on this data, ten were
+  invalid instruments (skeleton-based fibre widths reported ~7 µm for fibrils
+  that are 0.1–1 µm). They were retired-but-still-computed for a while, which
+  only meant the CSVs carried numbers nobody should read; the code, the columns
+  and the whole `skan` dependency are now **gone**, and
+  `tests/test_metrics.py::test_deleted_metrics_are_not_computed` keeps them
+  gone. Deleting them changed no live number — all 30 survivors are
+  bit-identical on both datasets before and after. **AUDIT §12 is the only
+  remaining record of why**, so read it before reintroducing a branch count, a
+  fibre width or Sholl analysis. The registry holds **30 live metrics**, 7 of
+  them `ecm_mask`-gated.
 - **Metrics are reported in µm, µm² and pN**; every pixel-valued column also
   keeps a raw-pixel twin so old outputs stay readable. Pixel size is read from
   the TIFF metadata, with `params.json` as an explicit override that warns on
@@ -281,5 +296,56 @@ Click **Browse** in the UI top right to point it at your experiment folder.
 4. **Batch tab** — confirm the file list looks right, click **Run Batch**
 5. **Review tab** — scroll through the segmented outputs to sanity-check
 6. **Analysis tab** — click **Load & Compute Batch**, then explore metrics and plots
+
+---
+
+## The two exploratory tabs
+
+The **Sarcomere** and **Myofibrils** tabs are not part of the measured
+pipeline. They read a `*_segmented.tiff` and write nothing; nothing they
+compute is in `METRIC_REGISTRY` or in any CSV, and `batch.py` never calls
+either module. They exist so that the method in `docs/AUDIT.md` §18–§21 can be
+seen on real data rather than only read about.
+
+**Sarcomere** detects z-lines on the cardiomyocyte actinin channel and traces
+myofibrils by Cao et al. (2023). Two results from §19–§20 govern any use of
+it:
+
+* the sarcomere length to quote is the **spectral** one (1.84 µm on this
+  dataset), which has no tuning parameter. The chain-derived length follows
+  the midpoint of the distance gate it was given, so it is close to circular;
+* the detection threshold must be **absolute, not a percentile**. A percentile
+  passes a fixed fraction of pixels whatever the input, which made collagen
+  produce as many "z-lines" as actinin.
+
+**Myofibrils** runs the iterative tracer in `myofibril.py`: seed few and
+confident, then let each chain's own axis and own spacing set the window it
+searches, with a backtrack for contention and a chain-level score for
+filtering. Every parameter is a labelled slider, every intermediate is a
+layer, and **every search window is drawn where the tracer looked, in the
+colour of the reason it gave up** — which is what answers "why did this chain
+stop here".
+
+Read **§21 before believing a longer chain is a better one.** Measured against
+the negative controls, growth driven by a chain's own geometry is a modest
+real gain, and **local re-detection inside the predicted window is not**: it
+lengthens the clover control exactly as much as it lengthens actinin, and it
+makes the links measurably worse against an independently measured fibril
+direction (32.3° → 36.1°). Its switch defaults to off and should stay there.
+
+Two defaults differ from the Sarcomere tab, both measured in §21.10/§21.12:
+the stage-1 filter is the **hybrid**, which cuts chains running *across* a
+bundle of parallel myofibrils from 28.2% to 19.2% at the same object yield;
+and a seed chain may **not** overrule the spectral direction map
+(`dir_yields=False`), which takes that figure to **4.9%** while the correct
+chains rise 84 → 97. The Sarcomere tab keeps the annulus and the paper's
+default, because §19–§20 are measured on them.
+
+**Caveat on "negative control".** Clover is the VinTS donor, i.e. **vinculin**,
+and costameres are vinculin bands in register with the Z-discs (Samarel 2005).
+So clover may be a partial *true positive* for sarcomere-band structure rather
+than a clean negative, and the actinin:clover ratio used throughout §19.9–§21
+is not a clean specificity measure. **Collagen** — 0.0% of patches above the
+periodicity null, 0 links in every §21 table — is the clean negative.
 
 ---
