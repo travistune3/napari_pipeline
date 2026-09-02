@@ -280,9 +280,11 @@ class SegmentTab(QWidget):
                 self.fret_tab.pixel_size_spin.setValue(
                     self.classifier.pixel_size_um)
                 self.viewer.status = f"Loaded {candidate.name} for this project"
-            except (ValueError, OSError) as e:
+            except Exception as e:
                 # A stale _VERSION lands here: say so rather than silently
-                # falling back to a model from the wrong project.
+                # falling back to a model from the wrong project. Broad on
+                # purpose — an unreadable pickle must not take the project
+                # switch (and the viewer) down with it.
                 print(f"[segment] {candidate} not loaded: {e}")
                 self.viewer.status = f"{candidate.name} not loaded: {e}"
         self.model_path_label.setText(

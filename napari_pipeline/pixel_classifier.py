@@ -27,6 +27,7 @@ Annotation format: (H, W, 3) uint8 per-class label array.
 """
 
 import os
+import warnings
 import numpy as np
 import joblib
 from joblib import Parallel, delayed
@@ -681,7 +682,31 @@ class PixelClassifier:
     @classmethod
     def load(cls, path):
         """Load a previously saved classifier."""
-        payload = joblib.load(str(path))
+        # sklearn raises InconsistentVersionWarning with no positional args
+        # when the pickle was written by a different sklearn. napari's
+        # NotificationManager.receive_warning does `message.args[0]` on every
+        # warning it is handed, so that empty-args warning turns a loadable
+        # model into an IndexError deep inside the unpickler. record=True
+        # swaps out showwarning for the duration, so the warning never
+        # reaches napari and we report the mismatch ourselves.
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            payload = joblib.load(str(path))
+        seen = set()
+        for w in caught:
+            text = str(w.message) or w.category.__name__
+            if w.category.__name__ == 'InconsistentVersionWarning':
+                text = (f"{path} was pickled by scikit-learn "
+                        f"{getattr(w.message, 'original_sklearn_version', '?')}, "
+                        f"running "
+                        f"{getattr(w.message, 'current_sklearn_version', '?')} "
+                        f"— the model still loads, but retrain if predictions "
+                        f"look wrong.")
+            # Unpickling repeats the same warning once per estimator.
+            if (w.category.__name__, text) in seen:
+                continue
+            seen.add((w.category.__name__, text))
+            print(f"[PixelClassifier] {w.category.__name__}: {text}")
         version = payload.get('version', 1)
 
         if version != cls._VERSION:
