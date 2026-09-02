@@ -3615,3 +3615,118 @@ comparability of 7 of the 30 metrics with this entire audit.
 
 What limits them is the ECM mask — **§22**. Read it before using any
 adhesion-ECM number.
+
+---
+
+## 24. Direction hints — a drawable fibril axis — 2026-09-02
+
+**Status: built and unit-tested; the measurement that prices it has not been
+run.** Nothing below is a result. §21.8–§21.12 are what motivated it and they
+still stand as written.
+
+### 24.1 Why it is a hint and not an algorithm
+
+Both halves of the cross-fibril problem route through one array, `dir_map`:
+
+* `fibril_direction` takes a bare **argmax** over the 1.4–2.4 µm band. Where
+  several myofibrils run in parallel their *lateral packing* lands in that same
+  band, so the patch can return the packing angle — and `trace`'s `direction`
+  rule then does not merely fail to stop a chain laid across the bundle, it
+  **endorses** it (`key = (2, -off)` is the best score available). 18% of
+  contested patches had the two peaks within 15% of each other (§21.8).
+* Where the map says nothing, nothing constrains. §21.10 measured **67% of
+  chains** sitting where `dir_map` has no opinion at all, and growth accepts
+  0.6% of the windows it opens, so a seed in a NaN patch is unconstrained.
+
+`resp_ang` tie-breaking (§21.8) and `SEED_DIR_YIELDS = False` (§21.12) took
+the cross-fibril rate 28.2% → 19.2% → 7.1%, but one chain in twenty still runs
+the wrong way and the two thirds `dir_map` cannot judge remain unmeasured.
+
+So the user draws ~4–8 strokes down the visible bundles and those strokes
+overwrite `dir_map` in the band they cover. **No new algorithm is involved** —
+`sarcomere.trace.dir_offset` and `myofibril._Ctx.dir_offset_at` already read
+that array and already own the accept/reject rule. What a hint changes is only
+*which cells of the map are authoritative*.
+
+### 24.2 The three departures, and why each is deliberate
+
+A painted patch has **absolute authority**, and that is three separate
+departures from what §20.15 and §20.14 measured:
+
+1. **Consulted first and alone.** If any patch centred on *or covering* the
+   point is locked, only locked angles enter the `argmin` — the spectral
+   angles of unlocked neighbours do not dilute a drawn stroke.
+2. **The rescue-only contract is lifted for locked cells, and only for them.**
+   `dir_offset` normally returns NaN when no patch is *centred* here, because
+   an off-centre spectral estimate is weak evidence (§20.15). A hand-drawn
+   axis is not weak evidence, and this is the half of the fix that reaches
+   §21.10's 67%.
+3. **`dir_yields` does not fire against a lock.** §21.12's finding is that the
+   more wrong a chain is, the more readily the one rule that would stop it
+   disarms itself. `sarcomere.trace`'s own default is **unchanged** — §20.14
+   stands for the tracer it was measured on; the gate is now
+   `dir_yields and not locked and (disowned(i, j, …) or disowned(j, i, …))`.
+
+**`DIR_TOL_DEG` is not widened for hints.** §20.15 measured 30° → 60° at three
+percent more links and no movement in the control.
+
+### 24.3 What was built
+
+* `napari_pipeline/dir_hints.py` — Qt-free, so a `docs/snippets/` script can
+  replay a store without napari. `rasterize` paints polylines onto
+  `fibril_direction`'s **exact** grid (`(H - patch)//stride + 1`, cell `(i,j)`
+  centred at `i*stride + patch/2`), computed from the image shape so hints
+  work with `use_direction` off and no map at all. One angle convention,
+  `atan2(dy, dx)` mod 180. `merge` returns a **fresh** array. `load`/`save`
+  keep `output/myofibril_hints.json`, keyed `'<basename>#<slice>'`, each
+  stroke carrying its own width, and the store records the `px_um` it was
+  drawn at — a stroke is drawn in pixels and its width stated in microns, so a
+  mismatch is a warning and never a silent rescale.
+* `sarcomere.trace(..., dir_lock=None)` and
+  `myofibril.trace_iterative(..., dir_lock=None)`, the latter passing it into
+  the seeding `trace` as well. **`dir_lock=None` changes not one link** — the
+  same guarantee `record` and `history` carry, and
+  `tests/test_dir_hints.py::test_dir_lock_none_changes_not_one_link` pins it.
+  `REASONS` and `_OUTCOMES` are unchanged: a hint-driven refusal is still
+  `'direction'`, and the visible hint layer is what says where it came from.
+* A **Direction hints** group box in the Myofibril tab, between Stage 1 and
+  Seed because that is where the data flows. One checkable `Draw hints`
+  button (select the layer, set `add_path`), a width slider, an `Apply hints`
+  checkbox — **off is the audited path, bit-identical** — `Clear this image` /
+  `Copy from previous`, and a live count of how many patches the strokes
+  actually lock. That count is not decoration: the map is sampled every 32 px
+  and the default 4 µm band is 22 px wide, **so a narrow stroke can govern
+  nothing at all** and the drawing on screen will not tell you.
+* The layer is created on `on_shown`, before any run — it is an input, not a
+  result — and `_drop_layers` serialises the strokes into the store before
+  removing anything, or the user's work would die on a tab switch.
+
+### 24.4 The measurement that has not been run
+
+`docs/snippets/myofibril_iterative/perpendicular_chains.py --hints <json>`,
+the §21.10/§21.12 instrument. The classification is scored against the
+**spectral** map, never the hinted one — scoring a hinted run against its own
+hints would be circular. Pass conditions, in order of authority:
+
+* the **cross-fibril chain fraction** (28.2% → 19.2% → 7.1%) must fall further;
+* the **aligned chain count must not fall** — §21.12 raised it 84 → 97, and a
+  hint that buys alignment by destroying correct chains is not a fix;
+* **not to be judged on link count or on a ratio.** §21.3 is the standing
+  example: local re-detection held the actinin:clover ratio at 3.6 → 3.5 while
+  both sides scaled together and the negative control became indistinguishable
+  from the positive;
+* **negative control: the same hints over `--channel collagen`** must still
+  give ~0 links (0.0% of patches above the periodicity null, 0 links in every
+  §21 table). Collagen, not clover — clover is the VinTS donor, i.e. vinculin
+  (§23), so it is a sensitivity probe and not a clean negative. A hint that
+  manufactures chains on collagen is a bug in the raster, not a discovery.
+
+A hinted run is an input to a measurement, so it is **not comparable** with an
+unhinted one; the tab's text summary and the script both say so on their face.
+
+### 24.5 Deliberately out of scope
+
+Forced seeds (§20.14's open case — a myofibril whose *seed* falls in a
+dominated patch) and link cut/join. Both are easier now that the "user
+overrides" plumbing exists, and holding them back is what lets the
+cross-fibril number above attribute to one change.

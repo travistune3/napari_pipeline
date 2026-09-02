@@ -31,13 +31,14 @@ from pathlib import Path
 import numpy as np
 import tifffile
 from napari.qt.threading import thread_worker
-from qtpy.QtCore import Qt
+from qtpy.QtCore import Qt, QTimer
 from qtpy.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QComboBox,
     QCheckBox, QGroupBox, QFormLayout, QSlider, QDoubleSpinBox, QFileDialog,
     QScrollArea, QTableWidget, QTableWidgetItem, QHeaderView, QSpinBox,
 )
 
+from napari_pipeline import dir_hints as dh
 from napari_pipeline import myofibril as myo
 from napari_pipeline import sarcomere as sarc
 
@@ -64,6 +65,10 @@ L_RESPANG = _n(1, 'Ridge angle (resp_ang)')
 L_MASK = _n(2, 'Mask')
 L_LABELS = _n(2, 'Labels')
 L_OBJECTS = _n(3, 'Objects')
+#: The one layer here that is an INPUT rather than a result: the hand-drawn
+#: fibril axes of `napari_pipeline.dir_hints`. It is built before any run,
+#: because being unable to draw until you have run once is backwards.
+L_HINTS = _n(4, 'Direction hints')
 L_SEEDS = _n(4, 'Seed chains')
 L_GROWN = _n(5, 'Growth links')
 L_RELEASED = _n(6, 'Released links')
@@ -96,7 +101,7 @@ L_WINDOW = {o: _n(5, f'Window: {o}') for o in _OUTCOMES}
 #: Every layer this tab owns, in pipeline order. `_drop_layers` walks it, so a
 #: new layer that is not in here leaks when the tab is hidden.
 _LAYERS = ((L_RAW, L_RESPONSE, L_RESPANG, L_MASK, L_LABELS, L_OBJECTS,
-            L_SEEDS, L_GROWN)
+            L_SEEDS, L_GROWN, L_HINTS)
            + tuple(L_WINDOW[o] for o in _OUTCOMES)
            + (L_RELEASED, L_DISPUTED, L_PRUNED, L_CHAINS, L_LAMBDA, L_PROM))
 
@@ -116,7 +121,9 @@ _STAGES = (
     ('7 Pruned', (L_PRUNED, L_CHAINS)),
     ('8 Final', (L_CHAINS, L_OBJECTS)),
 )
-_STAGE_FREE = _PATCH_LAYERS + (L_RESPANG,)
+#: Never hidden by the stage selector — you must be able to draw a hint
+#: at any stage, and `resp_ang` and the patch maps have their own switches.
+_STAGE_FREE = _PATCH_LAYERS + (L_RESPANG, L_HINTS)
 
 # 7-channel output indices (assemble_output in segmentation.py)
 _CH = {'Actinin (positive)': 3, 'Collagen (negative control)': 0}
@@ -201,6 +208,13 @@ class MyofibrilTab(QWidget):
         self._params = {}
         self._last = None
         self._history = []
+        #: ``dir_hints`` store: ``'<file>#<slice>' -> [{'points', 'width_um'}]``.
+        #: Autosaved; never held only in a napari layer, because `on_hidden`
+        #: drops every layer this tab owns and the user's work would die with
+        #: it on a tab switch.
+        self._hints = {}
+        self._hint_px_um = None
+        self._prev_selection = None
         self._build_ui()
         self._refresh_files()
 
@@ -428,6 +442,80 @@ class MyofibrilTab(QWidget):
             "channel. The bandpass has one peak per blob by construction, so "
             "splitting on it does nothing. Worth ~10% more objects."))
         layout.addWidget(s1)
+
+        # ---- Direction hints ----
+        # Between stage 1 and the seed because that is where the data flows:
+        # a hint feeds the direction map, and seeding is what consumes it.
+        hb = QGroupBox("Direction hints — you draw the fibril axis")
+        hbv = QVBoxLayout(hb)
+        cap = QLabel(
+            "Where several myofibrils run in parallel their lateral spacing "
+            "lands in the same band as the striation, so the spectrum can "
+            "return the packing angle and the tracer chains across the "
+            "bundle. A stroke down a bundle overrules it, and fills in the "
+            "two thirds of the image the spectrum says nothing about "
+            "(§21.8–§21.12). A painted patch is absolute: it overwrites the "
+            "spectrum, it fills NaN, and the chain cannot overrule it.")
+        cap.setWordWrap(True)
+        cap.setStyleSheet("color: #9a9a9a; font-style: italic; font-size: 10px;")
+        hbv.addWidget(cap)
+
+        self.draw_btn = QPushButton("Draw hints")
+        self.draw_btn.setCheckable(True)
+        self.draw_btn.setToolTip(
+            "Select the hint layer and put it in path-drawing mode. This is "
+            "the whole affordance — no hunting through napari's layer "
+            "controls for the right tool. Click again to go back to "
+            "pan/zoom and to whichever layer was selected before.\n\n"
+            "Draw one stroke down each visible bundle: 4–8 of them is the "
+            "gesture this was built for.")
+        self.draw_btn.toggled.connect(self._on_draw_toggled)
+        hbv.addWidget(self.draw_btn)
+
+        hbv.addWidget(self._param(
+            'hint_width_um', "Hint width (µm)", 0.5, 20.0,
+            dh.HINT_WIDTH_UM, 1,
+            "The band a stroke governs. The direction map is sampled every "
+            "32 px (5.8 µm at 0.18 µm/px) and a stroke only governs a patch "
+            "whose CENTRE it passes within half this width of — so watch the "
+            "locked count below rather than the stroke on screen: a narrow "
+            "hint can govern nothing at all.",
+            "Applies to strokes drawn from now on, so a narrow hint and a "
+            "wide one can coexist in one image."))
+        # The band you are about to govern is drawn at the width it will
+        # govern, so the stroke on screen is not a lie about its reach.
+        self._params['hint_width_um'].valueChanged.connect(self._on_hint_width)
+        hbv.addWidget(self._check(
+            'hint_enable', "Apply hints", True,
+            "Off is the audited path, bit-identical — dir_lock=None changes "
+            "not one link. Present so a hint can be A/B'd without deleting "
+            "it, which is the only way to say what it bought."))
+
+        row = QHBoxLayout()
+        clear_btn = QPushButton("Clear this image")
+        clear_btn.clicked.connect(self._clear_hints)
+        row.addWidget(clear_btn)
+        copy_btn = QPushButton("Copy from previous")
+        copy_btn.setToolTip(
+            "Adjacent slices of one field share their bundles, so this is "
+            "the commonest real gesture.")
+        copy_btn.clicked.connect(self._copy_prev_hints)
+        row.addWidget(copy_btn)
+        hbv.addLayout(row)
+
+        self.hint_label = QLabel("no hints")
+        self.hint_label.setWordWrap(True)
+        self.hint_label.setStyleSheet("color: #c8c8a0; font-size: 10px;")
+        hbv.addWidget(self.hint_label)
+
+        # Drawing a polyline emits `data` on every vertex, so a re-run per
+        # event is unusable. Debounced; a re-run only follows if the live
+        # checkbox is on.
+        self._hint_timer = QTimer(self)
+        self._hint_timer.setSingleShot(True)
+        self._hint_timer.setInterval(250)
+        self._hint_timer.timeout.connect(self._on_hints_settled)
+        layout.addWidget(hb)
 
         # ---- Seed ----
         sd = QGroupBox("Seed — sarcomere.trace, unchanged")
@@ -833,12 +921,264 @@ class MyofibrilTab(QWidget):
                 self.live_check.isChecked():
             self._run()
 
+    # -------------------------------------------------------------- hints ---
+    #: Gold, and the only layer here meant to be drawn ON rather than read.
+    _HINT_COLOR = (1.00, 0.84, 0.20, 1.0)
+
+    def _px(self):
+        spin = self.__dict__.get('px_spin')
+        v = float(spin.value()) if spin is not None else self._pixel_size_um
+        return v if v > 0 else 0.18
+
+    def _hint_key(self):
+        """``'<file>#<slice>'`` for the plane on screen, or None."""
+        path = self.__dict__.get('_file_path')
+        return None if path is None else dh.key(path, self._idx)
+
+    def _hint_store_path(self):
+        return Path(self._output_dir) / dh.STORE_NAME
+
+    def _load_hints(self):
+        """Read the store beside the outputs. Autosaved, so never modal."""
+        path = self._hint_store_path()
+        self._hints = dh.load(path)
+        self._hint_px_um = dh.store_pixel_size(path)
+        self._update_hint_status()
+
+    def _save_hints(self):
+        """Autosave: on run, on file change, and on the way out of the tab.
+
+        A hint is cheap to redraw and expensive to lose, and a modal save
+        would be one more thing between the user and the drawing.
+        """
+        try:
+            dh.save(self._hint_store_path(), self._hints, px_um=self._px())
+        except Exception:
+            pass
+
+    def _strokes(self):
+        k = self._hint_key()
+        return list(self._hints.get(k, [])) if k else []
+
+    def _ensure_hint_layer(self):
+        """Build or refresh the hint layer.
+
+        Called from `on_shown` **before any run**, because every other layer
+        here is a result and this one is an input: being unable to draw until
+        you have run once is backwards.
+        """
+        strokes = self._strokes()
+        px = self._px()
+        paths = [s['points'] for s in strokes]
+        widths = [max(s['width_um'] / px, 0.5) for s in strokes]
+        lyr = L.ensure_shapes(self.viewer, L_HINTS, paths, 'path',
+                              widths if widths else 1.0, self._HINT_COLOR,
+                              'transparent', opacity=0.45)
+        try:
+            lyr.current_edge_width = max(
+                self._val('hint_width_um') / px, 0.5)
+        except Exception:
+            pass
+        if not getattr(lyr, '_hint_hooked', False):
+            try:
+                lyr.events.data.connect(self._on_hint_data)
+                lyr._hint_hooked = True
+            except Exception:
+                pass                    # no event bus: the layer tests' stand-in
+        self._raise_hint_layer()
+        return lyr
+
+    def _raise_hint_layer(self):
+        """Keep the hint layer on top — the raw image would otherwise cover it.
+
+        `on_shown` builds it before there is anything to draw over, so once a
+        run adds the image layers it would sit underneath them.
+        """
+        lyrs = self.viewer.layers
+        move = getattr(lyrs, 'move', None)
+        if move is None or L_HINTS not in lyrs:
+            return
+        try:
+            move(list(lyrs).index(lyrs[L_HINTS]), len(lyrs))
+        except Exception:
+            pass
+
+    def _capture_hints(self):
+        """Serialise the layer's strokes back into `self._hints`.
+
+        **`_drop_layers` calls this before removing anything.** `on_hidden`
+        drops every layer this tab owns, so without it the user's strokes
+        die on a tab switch.
+
+        Each stroke keeps its **own** width, so a narrow hint and a wide one
+        coexist in one image. A stroke is matched to what we already stored
+        by its first vertex and keeps that width; anything new takes the
+        slider's current value. The layer's own ``edge_width`` is deliberately
+        **not** the source of truth -- napari fills it with its default for a
+        shape added by anything but the draw tool, and a default read back as
+        a width would silently reset a hint to a fifth of a micron.
+        """
+        if L_HINTS not in self.viewer.layers:
+            return
+        k = self._hint_key()
+        if k is None:
+            return
+        lyr = self.viewer.layers[L_HINTS]
+        data = getattr(lyr, 'data', None)
+        if isinstance(data, tuple):     # (shapes, shape_types), as stored
+            data = data[0]
+        default = self._val('hint_width_um') if 'hint_width_um' in \
+            self._params else dh.HINT_WIDTH_UM
+        known = {}
+        for st in self._hints.get(k, []):
+            known[self._stroke_id(st['points'])] = st['width_um']
+        out = []
+        for pts in (data or []):
+            pts = np.asarray(pts, float)
+            if pts.ndim != 2 or pts.shape[0] < 1:
+                continue
+            out.append({'points': pts,
+                        'width_um': known.get(self._stroke_id(pts),
+                                              float(default))})
+        strokes = dh.normalise(out, default)
+        if strokes:
+            self._hints[k] = strokes
+        else:
+            self._hints.pop(k, None)
+
+    @staticmethod
+    def _stroke_id(points):
+        """A stroke's identity for width bookkeeping: its first vertex."""
+        p = np.asarray(points, float)
+        return tuple(np.round(p[0][-2:], 3)) if p.size else ()
+
+    def _on_hint_data(self, _event=None):
+        """A vertex moved. Debounced — a re-run per vertex is unusable."""
+        t = self.__dict__.get('_hint_timer')
+        if t is not None:
+            t.start()
+
+    def _on_hints_settled(self):
+        self._capture_hints()
+        self._update_hint_status()
+        self._save_hints()
+        self._on_live()
+
+    def _on_hint_width(self, _v=None):
+        if L_HINTS in self.viewer.layers:
+            try:
+                self.viewer.layers[L_HINTS].current_edge_width = max(
+                    self._val('hint_width_um') / self._px(), 0.5)
+            except Exception:
+                pass
+
+    def _on_draw_toggled(self, on):
+        """One button: select the hint layer and pick the path tool.
+
+        The whole affordance, rather than hunting through napari's layer
+        controls for the right mode on the right layer.
+        """
+        lyr = self._ensure_hint_layer()
+        # The mode and the selection are set independently: a viewer stand-in
+        # without a selection model must still get the drawing tool.
+        try:
+            lyr.mode = 'add_path' if on else 'pan_zoom'
+        except Exception:
+            pass
+        try:
+            sel = self.viewer.layers.selection
+            if on:
+                self._prev_selection = sel.active
+                sel.active = lyr
+            else:
+                if self._prev_selection is not None:
+                    sel.active = self._prev_selection
+                self._prev_selection = None
+        except Exception:
+            pass
+
+    def _clear_hints(self):
+        k = self._hint_key()
+        if k:
+            self._hints.pop(k, None)
+        self._ensure_hint_layer()
+        self._update_hint_status()
+        self._save_hints()
+
+    def _copy_prev_hints(self):
+        """Adjacent slices of one field share their bundles."""
+        path = self.__dict__.get('_file_path')
+        k = self._hint_key()
+        if path is None or k is None or self._idx <= 0:
+            return
+        prev = self._hints.get(dh.key(path, self._idx - 1))
+        if not prev:
+            self._update_hint_status()
+            return
+        self._hints[k] = [dict(points=np.array(sk['points'], float),
+                               width_um=sk['width_um']) for sk in prev]
+        self._ensure_hint_layer()
+        self._update_hint_status()
+        self._save_hints()
+
+    def _hint_raster(self, shape):
+        """The current strokes on `fibril_direction`'s grid, or None.
+
+        Computed on the **Qt thread** and handed to the worker as two plain
+        arrays: the worker must not read a widget or touch a napari layer.
+        None means there is nothing to apply and the run is the audited path,
+        bit-identical.
+        """
+        strokes = self._strokes()
+        if not strokes or not self._val('hint_enable'):
+            return None
+        ang, lock = dh.rasterize(strokes, shape, self._px())
+        return (ang, lock) if lock.any() else None
+
+    def _update_hint_status(self):
+        """``3 hints · 812 / 4020 patches locked (20%) · 47 were NaN``.
+
+        The locked count is the number that says whether a stroke did
+        anything: the map is sampled every 32 px and a narrow hint can miss
+        every patch centre. The NaN count is the §21.10 half — patches the
+        spectrum had no opinion about at all.
+        """
+        lbl = self.__dict__.get('hint_label')
+        if lbl is None:
+            return
+        strokes = self._strokes()
+        if not strokes:
+            lbl.setText("no hints on this image — draw one stroke down each "
+                        "visible bundle")
+            return
+        shape = None
+        if self._stack is not None:
+            shape = (int(self._stack.shape[1]), int(self._stack.shape[2]))
+        if shape is None:
+            lbl.setText(f"{len(strokes)} hints · no image loaded")
+            return
+        ang, lock = dh.rasterize(strokes, shape, self._px())
+        n, tot = int(lock.sum()), int(lock.size)
+        txt = (f"{len(strokes)} hints · {n} / {tot} patches locked "
+               f"({100 * n / max(tot, 1):.0f}%)")
+        dir_map = self._last[2].get('dir_map') if self._last else None
+        if dir_map is not None and np.shape(dir_map) == lock.shape:
+            was_nan = int((lock & ~np.isfinite(np.asarray(dir_map))).sum())
+            txt += f" · {was_nan} were NaN"
+        if not self._val('hint_enable'):
+            txt += "   (not applied — 'Apply hints' is off)"
+        if self._hint_px_um and abs(self._hint_px_um - self._px()) > 1e-6:
+            txt += (f"   ⚠ store drawn at {self._hint_px_um:g} µm/px, "
+                    f"this image is {self._px():g}")
+        lbl.setText(txt)
+
     # ------------------------------------------------------------ loading ---
     def set_project_dir(self, path):
         self._project_dir = Path(path)
         self._output_dir = Path(path) / 'output'
         self.dir_label.setText(str(self._output_dir))
         self._read_pixel_size()
+        self._load_hints()
         self._refresh_files()
 
     def _read_pixel_size(self):
@@ -858,6 +1198,7 @@ class MyofibrilTab(QWidget):
         if d:
             self._output_dir = Path(d)
             self.dir_label.setText(str(self._output_dir))
+            self._load_hints()
             self._refresh_files()
 
     def _refresh_files(self):
@@ -880,6 +1221,9 @@ class MyofibrilTab(QWidget):
                 or index >= len(self._files):
             return
         path = self._files[index]
+        self._capture_hints()
+        self._save_hints()
+        self._file_path = path
         self._pending = None
         self._token += 1
         token = self._token
@@ -919,6 +1263,7 @@ class MyofibrilTab(QWidget):
     def _goto(self, idx):
         if self._stack is None:
             return
+        self._capture_hints()           # before _idx moves off this plane
         self._idx = int(np.clip(idx, 0, self._n_images - 1))
         if self.nav_slider.value() != self._idx:
             self.nav_slider.blockSignals(True)
@@ -927,6 +1272,9 @@ class MyofibrilTab(QWidget):
         self._describe()
 
     def _describe(self):
+        if self._visible:
+            self._ensure_hint_layer()
+        self._update_hint_status()
         rec = self._records[self._idx] if self._idx < len(self._records) else {}
         self.image_label.setText(
             f"[{self._idx + 1}/{self._n_images}] {rec.get('filename', '?')}   "
@@ -947,6 +1295,12 @@ class MyofibrilTab(QWidget):
         px = s1['px_um']
         want_patches = self.patch_check.isChecked()
         token = self._token
+        # Read the strokes off the layer NOW, on the Qt thread -- the worker
+        # must not touch a napari layer.
+        self._capture_hints()
+        self._save_hints()
+        hint_raster = self._hint_raster(img.shape)
+        n_hints = len(self._strokes()) if self._val('hint_enable') else 0
 
         self._busy = True
         self.run_btn.setEnabled(False)
@@ -972,12 +1326,21 @@ class MyofibrilTab(QWidget):
                         img, px, resp_ang=ra, resp=rr)
                 else:
                     dir_map, _prom = sarc.fibril_direction(img, px)
+            # Hand-drawn axes overwrite the spectrum where they were painted
+            # and fill it where it was silent (§21.8-§21.12). `merge` returns
+            # a fresh array, so the spectral map is not mutated.
+            spectral = dir_map
+            dir_lock = None
+            if hint_raster is not None:
+                dir_map, dir_lock = dh.merge(dir_map, *hint_raster)
             history = []
             res = myo.trace_iterative(
                 objs, resp=resp, resp_ang=resp_ang, shape=img.shape,
-                dir_map=dir_map, history=history, **tk)
+                dir_map=dir_map, dir_lock=dir_lock, history=history, **tk)
             res.update(resp=resp, resp_ang=resp_ang, zl=zl, labels=labels,
-                       dir_map=dir_map, history=history, kind=s1['kind'],
+                       dir_map=dir_map, dir_lock=dir_lock,
+                       dir_spectral=spectral, n_hints=n_hints,
+                       history=history, kind=s1['kind'],
                        thresh_used=s1['thresh'])
             maps = sarc.patch_maps(img, mask, px) if want_patches else None
             return res, maps
@@ -1018,7 +1381,14 @@ class MyofibrilTab(QWidget):
         Removal is for leaving the tab and for turning the patch maps off.
         Stepping between stages goes through `_apply_stage`, which sets
         `visible` and does not tear a visual down.
+
+        **The hints are serialised before anything is removed.** They are an
+        input the user drew, not a result that can be recomputed, and
+        `on_hidden` drops every layer this tab owns -- so without this the
+        strokes would die on a tab switch.
         """
+        if only is None or L_HINTS in only:
+            self._capture_hints()
         for n in (_LAYERS if only is None else only):
             if n in self.viewer.layers:
                 self.viewer.layers.remove(n)
@@ -1214,6 +1584,10 @@ class MyofibrilTab(QWidget):
                            colormap='turbo', scale=(sarc.STRIDE_PX,) * 2,
                            translate=(off, off), opacity=0.75)
 
+        # An input, not a result -- built here only so it survives a redraw
+        # and stays above the image layers `_show` just (re)created.
+        self._ensure_hint_layer()
+
         self._apply_stage()
         self._fill_table(chains, scores, ids)
         self._describe_step(step_i, step)
@@ -1363,6 +1737,22 @@ class MyofibrilTab(QWidget):
             lines.append(
                 f"fibril dir     : "
                 f"{100 * np.isfinite(res['dir_map']).mean():.0f}% of patches")
+        # A hinted run is not comparable with an unhinted one, so the text
+        # report has to say which it was -- a screenshot of an unlabelled
+        # hinted run is a result nobody can reproduce.
+        lock = res.get('dir_lock')
+        if lock is None:
+            lines.append("direction hints: none — the audited path")
+        else:
+            lock = np.asarray(lock, bool)
+            spec = res.get('dir_spectral')
+            filled = (int((lock & ~np.isfinite(np.asarray(spec))).sum())
+                      if spec is not None else 0)
+            lines.append(
+                f"direction hints: {res.get('n_hints', 0)} strokes · "
+                f"{int(lock.sum())} / {lock.size} patches locked "
+                f"({100 * lock.mean():.0f}%), {filled} of them NaN before"
+                f"   <- HINTED RUN, not comparable with an unhinted one")
         hist = res.get('history') or []
         if hist:
             lines.append("")
@@ -1392,10 +1782,14 @@ class MyofibrilTab(QWidget):
     # -------------------------------------------------------- tab switching -
     def on_shown(self):
         self._visible = True
+        # Before any run: this layer is an input.
+        self._ensure_hint_layer()
+        self._update_hint_status()
         if self._pending is not None:
             payload, self._pending = self._pending, None
             self._show(*payload)
 
     def on_hidden(self):
         self._visible = False
-        self._drop_layers()
+        self._drop_layers()             # serialises the hints on the way out
+        self._save_hints()

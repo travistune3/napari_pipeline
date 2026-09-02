@@ -531,6 +531,7 @@ def trace(objs, px_um=0.18, d_lo_um=1.2, d_hi_um=2.6, max_ang_diff=30.0,
           min_bend=135.0, perp_lo=45.0, crowd_thresh=7,
           sl_um=DEFAULT_SL_UM, shape=None, dir_map=None,
           dir_stride=STRIDE_PX, dir_off=PATCH_PX / 2.0, dir_tol=DIR_TOL_DEG,
+          dir_lock=None,
           endpoint_um=ENDPOINT_UM, endpoint_bend=ENDPOINT_BEND,
           reciprocal=True, recip_tol=RECIP_TOL_DEG, dir_yields=True,
           dir_cover=True,
@@ -721,6 +722,33 @@ def trace(objs, px_um=0.18, d_lo_um=1.2, d_hi_um=2.6, max_ang_diff=30.0,
                             for y, x in P])
 
     patch_px = 2.0 * dir_off
+    if dir_lock is not None:
+        dir_lock = np.asarray(dir_lock, bool)
+        if dir_map is None or dir_lock.shape != np.shape(dir_map):
+            raise ValueError(
+                "dir_lock needs the dir_map it was merged into: pass "
+                "dir_hints.merge(dir_map, ang, lock)'s two outputs together")
+
+    def locked_dirs(y, x):
+        """Every hand-drawn angle governing this point (`dir_lock`).
+
+        Covering patches count, not just the centred one -- that is the
+        §20.15 departure, and it is what lets a stroke reach the ground the
+        spectrum had no opinion about.
+        """
+        if dir_lock is None:
+            return []
+        out = []
+        i0 = max(0, int(np.ceil((y - patch_px) / dir_stride)))
+        j0 = max(0, int(np.ceil((x - patch_px) / dir_stride)))
+        for i in range(i0, min(dir_lock.shape[0], int(y // dir_stride) + 1)):
+            for j in range(j0, min(dir_lock.shape[1],
+                                   int(x // dir_stride) + 1)):
+                if dir_lock[i, j]:
+                    a = float(dir_map[i, j])
+                    if np.isfinite(a):
+                        out.append(a)
+        return out
 
     def local_dirs(y, x):
         """Every spectral fibril direction measured *over* an image point.
@@ -758,24 +786,34 @@ def trace(objs, px_um=0.18, d_lo_um=1.2, d_hi_um=2.6, max_ang_diff=30.0,
     def dir_offset(y, x, conn):
         """Smallest departure of a link from any direction measured over it.
 
-        Returns ``(offset, fibril)``, both NaN where no patch names a
-        direction there. The minimum, not the mean: two overlapping patches
-        that disagree are two structures, and a link only has to follow one.
+        Returns ``(offset, fibril, locked)``; the first two are NaN where no
+        patch names a direction there, and ``locked`` says the answer came
+        from a hand-drawn hint rather than from the spectrum. The minimum,
+        not the mean: two overlapping patches that disagree are two
+        structures, and a link only has to follow one.
         """
+        drawn = locked_dirs(y, x)
+        if drawn:
+            # A stroke is consulted first and alone: the spectral angles of
+            # unlocked neighbours do not get to dilute it.
+            offs = [_axis_diff(conn, a) for a in drawn]
+            k = int(np.argmin(offs))
+            return offs[k], drawn[k], True
         near_a = local_dir(y, x)
         if not np.isfinite(near_a):
             # No patch is centred here, so the map says nothing and Cao's own
             # rules apply -- exactly as before. Covering patches are allowed to
             # *overrule* a veto, never to extend the map's reach into ground it
             # had no opinion about: extending it costs 144 links and 52 chains
-            # for nothing the negative control can see (AUDIT §20.15).
-            return np.nan, np.nan
+            # for nothing the negative control can see (AUDIT §20.15). A
+            # hand-drawn hint is the one exception, handled above.
+            return np.nan, np.nan, False
         angs = local_dirs(y, x) if dir_cover else []
         if near_a not in angs:
             angs = angs + [near_a]
         offs = [_axis_diff(conn, a) for a in angs]
         k = int(np.argmin(offs))
-        return offs[k], angs[k]
+        return offs[k], angs[k], False
 
     tree = cKDTree(P)
     near = {i: [j for j in tree.query_ball_point(P[i], d_hi)
@@ -897,10 +935,11 @@ def trace(objs, px_um=0.18, d_lo_um=1.2, d_hi_um=2.6, max_ang_diff=30.0,
                     continue
                 v = P[j] - P[i]
                 conn = float(np.degrees(np.arctan2(v[0], v[1])) % 180.0)
-                off, fibril = dir_offset(*((P[i] + P[j]) / 2.0), conn)
+                off, fibril, locked = dir_offset(*((P[i] + P[j]) / 2.0), conn)
                 if np.isfinite(off) and off > dir_tol and not (
-                        dir_yields and (disowned(i, j, fibril) or
-                                        disowned(j, i, fibril))):
+                        dir_yields and not locked and
+                        (disowned(i, j, fibril) or
+                         disowned(j, i, fibril))):
                     rej(i, j, 'direction')
                     continue
                 if reciprocal and not (support(i, j) and support(j, i)):
@@ -960,10 +999,11 @@ def trace(objs, px_um=0.18, d_lo_um=1.2, d_hi_um=2.6, max_ang_diff=30.0,
                     continue           # the gap must be whole missing z-disks
             v = P[j] - P[i]
             conn = float(np.degrees(np.arctan2(v[0], v[1])) % 180.0)
-            off, fibril = dir_offset(*((P[i] + P[j]) / 2.0), conn)
+            off, fibril, locked = dir_offset(*((P[i] + P[j]) / 2.0), conn)
             if np.isfinite(off) and off > dir_tol and \
-                    not (dir_yields and (disowned(i, j, fibril) or
-                                         disowned(j, i, fibril))):
+                    not (dir_yields and not locked and
+                         (disowned(i, j, fibril) or
+                          disowned(j, i, fibril))):
                 continue
             link(i, j)
             if is_bridge:

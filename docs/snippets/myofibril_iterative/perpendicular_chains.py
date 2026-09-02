@@ -23,7 +23,32 @@ Three questions, three answers:
 3. whether they are **seeded** that way or **grown** that way -- i.e. whether
    this is inherited from `sarcomere.trace` or added here.
 
+**With ``--hints`` this is also the instrument that prices a hand-drawn
+fibril axis.** `dir_hints` lets the user overwrite `dir_map` where the
+spectrum returned the packing angle and fill it where it said nothing, and
+the number that must move is the one this script reports:
+
+* the **cross-fibril fraction** (28.2% annulus, 19.2% hybrid, 7.1% with
+  ``SEED_DIR_YIELDS=False``) should fall further;
+* the **aligned chain count must not fall** -- §21.12 raised it 84 -> 97, and
+  a hint that buys alignment by destroying correct chains is not a fix;
+* **do not judge it on link count or on a ratio.** §21.3 is the standing
+  example: local re-detection held the actinin:clover ratio at 3.6 -> 3.5
+  while both sides scaled together and the negative control became
+  indistinguishable from the positive.
+* **negative control:** ``--channel collagen`` with the *same* hints must
+  still give ~0 links. Collagen, not clover -- clover is the VinTS donor,
+  i.e. vinculin, and costameres flank the z-lines at 1.8-2.0 um against this
+  dataset's measured 1.84, so clover is a sensitivity probe and not a clean
+  negative. A hint that manufactures chains on collagen is a bug in the
+  raster, not a discovery.
+
+Note that the classification below reads the **spectral** map, never the
+hinted one -- scoring a hinted run against its own hints would be circular.
+
 Usage:  python perpendicular_chains.py [n_images_per_mouse]
+                                       [--hints output/myofibril_hints.json]
+                                       [--channel actinin|collagen|clover]
 
 Results and reasoning: AUDIT §21.10.
 """
@@ -32,9 +57,21 @@ import sys
 import numpy as np
 
 import harness as C
-from harness import myo, sarc
+from harness import dh, myo, sarc
 
-N_PER_MOUSE = int(sys.argv[1]) if len(sys.argv) > 1 else 1
+
+def _flag(name, default=None):
+    if name in sys.argv:
+        return sys.argv[sys.argv.index(name) + 1]
+    return default
+
+
+HINTS_PATH = _flag('--hints')
+CHANNEL = _flag('--channel', 'actinin')
+_pos = [a for a in sys.argv[1:] if not a.startswith('--')
+        and a not in (HINTS_PATH, CHANNEL)]
+N_PER_MOUSE = int(_pos[0]) if _pos else 1
+HINTS = dh.load(HINTS_PATH) if HINTS_PATH else {}
 THRESH = sarc.DEFAULT_THRESHOLD
 ALIGNED, PERP = 30.0, 60.0
 
@@ -91,32 +128,49 @@ def report(name, rows):
               f"p90 {np.percentile(sel, 90):4.1f}")
     known = [n for c, n in rows if c in ('aligned', 'perpendicular')]
     perp = [n for c, n in rows if c == 'perpendicular']
+    aligned = [n for c, n in rows if c == 'aligned']
     if known:
         print(f"    -> of the chains the spectrum can judge, "
-              f"{100 * len(perp) / len(known):.1f}% run across the fibrils")
+              f"{100 * len(perp) / len(known):.1f}% run across the fibrils "
+              f"({len(aligned)} aligned, {len(perp)} across)")
+        print("       (cross-fibril fraction must FALL and the aligned count "
+              "must NOT — see the module docstring)")
 
 
 if __name__ == '__main__':
     files = C.images(N_PER_MOUSE)
-    print(f"{len(files)} images, threshold {THRESH:.4f}")
+    print(f"{len(files)} images, channel {CHANNEL}, threshold {THRESH:.4f}")
+    if HINTS_PATH:
+        print(f"hints: {HINTS_PATH} — {len(HINTS)} hinted planes in the store")
+    else:
+        print("hints: none — this is the audited path, bit-identical")
     print(f"aligned <= {ALIGNED:.0f}deg, perpendicular >= {PERP:.0f}deg "
           f"from the local spectral fibril direction")
 
     all_rows = {'trace': [], 'iterative': [], 'seeds': []}
     end_resp = {'trace': [], 'iterative': []}
+    n_hinted, n_locked = 0, 0
 
     for f in files:
-        s = C.stage1(f, C.CHANNELS['actinin'], THRESH)
+        s = C.stage1(f, C.CHANNELS[CHANNEL], THRESH)
+        # The SPECTRAL map, kept aside: the classification below is scored
+        # against it whether or not the run was hinted, because scoring a
+        # hinted run against its own hints would be circular.
         dm = s['dir_map']
+        hinted, lock = C.apply_hints(HINTS, f, dm, s['img'].shape)
+        if lock is not None:
+            n_hinted += 1
+            n_locked += int(lock.sum())
 
         ch_a, _sa, _ba = sarc.trace(s['objs'], C.PX, shape=s['img'].shape,
-                                    dir_map=dm)
+                                    dir_map=hinted, dir_lock=lock)
         all_rows['trace'] += classify(ch_a, s['objs'], dm)
 
         hist = []
         res = myo.trace_iterative(s['objs'], C.PX, resp=s['resp'],
                                   resp_ang=s['resp_ang'], shape=s['img'].shape,
-                                  thresh=THRESH, dir_map=dm, history=hist)
+                                  thresh=THRESH, dir_map=hinted,
+                                  dir_lock=lock, history=hist)
         all_rows['iterative'] += classify(res['chains'], res['objs'], dm)
         seeds = next((st.chains for st in hist if st.phase == 'seed'), [])
         all_rows['seeds'] += classify(seeds, res['objs'], dm)
@@ -137,6 +191,10 @@ if __name__ == '__main__':
         print(f"  {f.split('/')[-1][:40]:40s} done", flush=True)
 
     print("\n=== chain orientation against the spectral fibril direction ===")
+    if HINTS_PATH:
+        print(f"  ({n_hinted} of {len(files)} images hinted, "
+              f"{n_locked} patches locked in total — a hinted run is NOT "
+              f"comparable with an unhinted one)")
     report('seed chains (sarcomere.trace inside trace_iterative)',
            all_rows['seeds'])
     report('sarcomere.trace', all_rows['trace'])

@@ -22,6 +22,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
 import common as sd                                        # noqa: E402
 from napari_pipeline import sarcomere as sarc               # noqa: E402
 from napari_pipeline import myofibril as myo                # noqa: E402
+from napari_pipeline import dir_hints as dh                 # noqa: E402
 
 PX = sd.PX_UM
 
@@ -84,3 +85,50 @@ def chain_stats(chains, n_objs):
         p90_len=float(np.percentile(lens, 90)) if lens.size else float('nan'),
         frac8=float(lens[lens >= 8].sum() / lens.sum()) if lens.sum() else 0.0,
     )
+
+
+# ----------------------------------------------------- hand-drawn hints ---
+def hint_key(path):
+    """The `dir_hints` key the Myofibril tab would have stored for an image.
+
+    The tab keys by ``'<segmented stack>#<slice>'`` because that is what it
+    has on screen; these scripts iterate raw image paths. The batch manifest
+    is what relates the two, so the translation lives here rather than being
+    guessed at each call site.
+    """
+    man = sd.manifest()
+    b = os.path.basename(path)
+    if b not in man:
+        return None
+    geno, _mouse, idx = man[b]
+    return dh.key(f"{geno}_segmented.tiff", idx)
+
+
+def hints_for(store, path):
+    """The strokes drawn on one image, or ``[]``.
+
+    Falls back to the raw basename so a store written by a script -- rather
+    than by the tab -- can be keyed the obvious way.
+    """
+    if not store:
+        return []
+    k = hint_key(path)
+    if k and k in store:
+        return store[k]
+    b = os.path.basename(path)
+    return store.get(dh.key(b, 0)) or store.get(b) or []
+
+
+def apply_hints(store, path, dir_map, shape):
+    """``(dir_map, dir_lock)`` for one image, or ``(dir_map, None)``.
+
+    ``None`` means the run is the audited path, bit-identical -- which is the
+    row every hinted number has to be read against.
+    """
+    strokes = hints_for(store, path)
+    if not strokes:
+        return dir_map, None
+    ang, lock = dh.rasterize(strokes, shape, PX)
+    if not lock.any():
+        return dir_map, None
+    return dh.merge(dir_map, ang, lock)

@@ -27,7 +27,7 @@ from napari_pipeline.ui.myofibril_tab import (
     MyofibrilTab, _LAYERS, _PATCH_LAYERS, _STAGES, _OUTCOMES,
     L_RAW, L_RESPONSE, L_RESPANG, L_MASK, L_LABELS, L_OBJECTS, L_SEEDS,
     L_GROWN, L_RELEASED, L_DISPUTED, L_PRUNED, L_CHAINS, L_LAMBDA, L_PROM,
-    L_WINDOW,
+    L_HINTS, L_WINDOW,
 )
 
 #: The order `_show` builds them in. Patch maps come last because they are
@@ -36,7 +36,7 @@ BUILD_ORDER = ([L_RAW, L_RESPONSE, L_RESPANG, L_MASK, L_LABELS, L_OBJECTS,
                 L_SEEDS, L_GROWN]
                + [L_WINDOW[o] for o in _OUTCOMES]
                + [L_RELEASED, L_DISPUTED, L_PRUNED, L_CHAINS, L_PROM,
-                  L_LAMBDA])
+                  L_LAMBDA, L_HINTS])
 
 
 class _FakeLayer:
@@ -119,6 +119,10 @@ def _tab(visible=True):
     tab._stage = len(_STAGES) - 1
     tab._stage_btns = []
     tab._params = {}
+    # The hint store is an input the tab holds itself, never only in a layer.
+    tab._hints = {}
+    tab._hint_px_um = None
+    tab._prev_selection = None
     return tab
 
 
@@ -218,8 +222,11 @@ def test_each_stage_shows_its_own_layers_over_the_raw_image():
     for i, (_, wanted) in enumerate(_STAGES):
         tab._stage = i
         tab._apply_stage()
-        assert _visible(tab) == ({L_RAW} | set(wanted)) - set(_PATCH_LAYERS) \
-            - {L_RESPANG}, f"stage {i}"
+        # The hint layer is stage-free: you must be able to draw at any
+        # stage, so it is excluded from both sides rather than expected.
+        assert _visible(tab) - {L_HINTS} == \
+            ({L_RAW} | set(wanted)) - set(_PATCH_LAYERS) - {L_RESPANG}, \
+            f"stage {i}"
 
 
 def test_changing_stage_adds_and_removes_nothing():
@@ -395,7 +402,9 @@ def test_returning_to_the_tab_draws_the_held_result():
     tab = _tab(visible=False)
     tab._pending = (IMG, MASK, _result(), _maps(), PX, PARAMS)
     tab.on_shown()
-    assert [n for _, n in tab.viewer.added] == BUILD_ORDER
+    # The hint layer comes first: it is an input and `on_shown` builds it
+    # before any result exists to draw it over.
+    assert [n for _, n in tab.viewer.added] == [L_HINTS] + BUILD_ORDER[:-1]
     assert tab._pending is None                    # drawn once, not twice
 
 
@@ -491,9 +500,9 @@ def test_every_tracer_parameter_is_reachable_from_the_tab():
     import inspect
     from pathlib import Path
 
-    supplied = {'objs', 'resp', 'resp_ang', 'shape', 'dir_map', 'history',
-                'sl_um', 'dir_stride', 'dir_off', 'dir_tol', 'weights',
-                'seed_kw'}
+    supplied = {'objs', 'resp', 'resp_ang', 'shape', 'dir_map', 'dir_lock',
+                'history', 'sl_um', 'dir_stride', 'dir_off', 'dir_tol',
+                'weights', 'seed_kw'}
     src = Path('napari_pipeline/ui/myofibril_tab.py').read_text(
         encoding='utf-8')
     names = set(inspect.signature(myo.trace_iterative).parameters) - supplied
@@ -524,3 +533,65 @@ def test_a_released_link_is_drawn_as_a_segment_not_a_zero_length_path():
         a = res['objs'][obj]
         b = res['objs'][neighbour]
         assert (a['y'], a['x']) != (b['y'], b['x'])
+
+
+# --------------------------------------------------- direction hints ---
+# The hint layer is the one INPUT layer this tab owns, so it breaks two of
+# the assumptions every other layer here rests on: it must exist before any
+# run, and what is drawn on it must survive `on_hidden` dropping every layer.
+
+def _hinted(tmp_path, visible=True):
+    tab = _tab(visible=visible)
+    tab._output_dir = tmp_path
+    tab._file_path = tmp_path / 'x_segmented.tiff'
+    tab._idx = 0
+    tab._stack = None
+    return tab
+
+
+def test_the_hint_layer_exists_before_any_run(tmp_path):
+    """Being unable to draw until you have run once is backwards."""
+    tab = _hinted(tmp_path)
+    tab.on_shown()
+    assert L_HINTS in tab.viewer.layers
+    assert [n for _, n in tab.viewer.added] == [L_HINTS]
+
+
+def test_hints_survive_leaving_and_returning_to_the_tab(tmp_path):
+    """`on_hidden` drops every layer — the strokes must not go with them."""
+    tab = _hinted(tmp_path)
+    tab.on_shown()
+    stroke = np.array([[64.0, 0.0], [64.0, 300.0]])
+    tab.viewer.layers[L_HINTS].data = [stroke]
+
+    tab.on_hidden()
+    assert L_HINTS not in tab.viewer.layers
+    assert list(tab._hints) == ['x_segmented.tiff#0']
+
+    tab.on_shown()
+    back = tab.viewer.layers[L_HINTS].data
+    back = back[0] if isinstance(back, tuple) else back
+    assert len(back) == 1 and np.allclose(back[0], stroke)
+
+
+def test_the_strokes_are_autosaved_beside_the_outputs(tmp_path):
+    from napari_pipeline import dir_hints as dh
+    tab = _hinted(tmp_path)
+    tab.on_shown()
+    tab.viewer.layers[L_HINTS].data = [np.array([[64.0, 0.0], [64.0, 300.0]])]
+    tab.on_hidden()
+    assert (tmp_path / dh.STORE_NAME).exists()
+    assert list(dh.load(tmp_path / dh.STORE_NAME)) == ['x_segmented.tiff#0']
+
+
+def test_a_run_keeps_the_hint_layer_and_adds_it_only_once(tmp_path):
+    """The scenegraph contract, extended to the one layer built out of band."""
+    tab = _hinted(tmp_path)
+    tab.on_shown()
+    tab.viewer.added.clear()
+    _run(tab)
+    assert L_HINTS not in [n for _, n in tab.viewer.added]   # already there
+    tab.viewer.added.clear()
+    tab.viewer.layers.removed.clear()
+    _run(tab)
+    assert tab.viewer.added == [] and tab.viewer.layers.removed == []

@@ -531,7 +531,7 @@ class _Ctx:
 
     def __init__(self, objs, px_um, resp, resp_ang, thresh, dir_map,
                  dir_stride, dir_off, dir_tol, weights, n_ref, cv_ref,
-                 fit_k, default_step, shape, bridges):
+                 fit_k, default_step, shape, bridges, dir_lock=None):
         self.objs = objs
         # The live set of bridged index pairs, shared with the tracer so a
         # chain can tell a spanned gap from an irregular spacing.
@@ -544,6 +544,10 @@ class _Ctx:
         self.dir_stride = float(dir_stride)
         self.dir_off = float(dir_off)
         self.dir_tol = float(dir_tol)
+        #: Which cells of `dir_map` a hand-drawn hint governs, or None. See
+        #: `napari_pipeline.dir_hints` and `dir_offset_at`.
+        self.dir_lock = None if dir_lock is None else np.asarray(dir_lock,
+                                                                 bool)
         self.weights = dict(weights)
         self.n_ref = int(n_ref)
         self.cv_ref = float(cv_ref)
@@ -623,13 +627,47 @@ class _Ctx:
                     out.append(a)
         return out
 
+    def _locked_dirs(self, y, x):
+        """Every hand-drawn angle governing this point (`dir_lock`).
+
+        Covering patches count, not just the centred one. That is the same
+        departure from §20.15's rescue-only contract that `sarcomere.trace`
+        makes for a hint, and for the same reason: a hand-drawn axis is not
+        the weak evidence an off-centre spectral estimate is, and §21.10
+        measured 67% of chains sitting where the spectrum says nothing.
+        """
+        if self.dir_lock is None or self.dir_map is None:
+            return []
+        patch_px = 2.0 * self.dir_off
+        out = []
+        i0 = max(0, int(np.ceil((y - patch_px) / self.dir_stride)))
+        j0 = max(0, int(np.ceil((x - patch_px) / self.dir_stride)))
+        for i in range(i0, min(self.dir_lock.shape[0],
+                               int(y // self.dir_stride) + 1)):
+            for j in range(j0, min(self.dir_lock.shape[1],
+                                   int(x // self.dir_stride) + 1)):
+                if self.dir_lock[i, j]:
+                    a = float(self.dir_map[i, j])
+                    if np.isfinite(a):
+                        out.append(a)
+        return out
+
     def dir_offset_at(self, mid, conn):
         """Smallest departure of a link angle from any direction over it.
 
         ``None`` where the map has no opinion. The minimum, not the mean: two
         overlapping patches that disagree are two structures, and a link only
         has to follow one.
+
+        A **hand-drawn** patch is consulted first and alone: where one governs
+        this point the spectral angles of unlocked neighbours do not get to
+        dilute it, and no patch has to be *centred* here for it to speak.
+        This reaches both the ``direction`` growth reason and the
+        ``direction`` score term.
         """
+        drawn = self._locked_dirs(mid[0], mid[1])
+        if drawn:
+            return float(min(axis_diff(conn, a) for a in drawn))
         if self.dir_map is None:
             return None
         i = int(round((mid[0] - self.dir_off) / self.dir_stride))
@@ -659,6 +697,7 @@ def trace_iterative(
         thresh=sarc.DEFAULT_THRESHOLD,
         dir_map=None, dir_stride=sarc.STRIDE_PX,
         dir_off=sarc.PATCH_PX / 2.0, dir_tol=sarc.DIR_TOL_DEG,
+        dir_lock=None,
         sl_um=sarc.DEFAULT_SL_UM,
         seed_min_len=SEED_MIN_LEN, seed_score_min=SEED_SCORE_MIN,
         grow_along_um=GROW_ALONG_UM, grow_across_um=GROW_ACROSS_UM,
@@ -717,6 +756,21 @@ def trace_iterative(
         `sarcomere.stage1`. Without ``resp`` there is no local re-detection
         and the ``response`` score term drops out; without ``resp_ang`` the
         ``perp`` term drops out.
+    dir_lock : ndarray of bool or None
+        Which cells of ``dir_map`` a **hand-drawn** fibril axis governs --
+        `dir_hints.rasterize` paints it and `dir_hints.merge` writes the
+        angles into ``dir_map`` itself, so this only says which cells are
+        authoritative. Left ``None`` -- the default -- **not one link
+        changes**, and it is passed through to the seeding `sarcomere.trace`
+        as well, so a hint constrains the seeds it constrains the growth of.
+
+        It exists because both halves of §21.8-§21.12 route through
+        ``dir_map``: where several myofibrils run in parallel their lateral
+        packing lands in the same spectral band as the striation, so the
+        argmax can return the packing angle and the ``direction`` rule then
+        *endorses* a chain laid across the bundle; and where the map is NaN
+        -- 67% of chains, §21.10 -- nothing constrains at all. See
+        `napari_pipeline.dir_hints`.
     history : list or None
         Left ``None`` this function behaves exactly as it does without the
         parameter -- **not one link changes**. Pass a list and it is filled
@@ -749,7 +803,7 @@ def trace_iterative(
     bridges = set()             # (min, max) index pairs spanning a gap
     ctx = _Ctx(objs, px_um, resp, resp_ang, thresh, dir_map, dir_stride,
                dir_off, dir_tol, weights, n_ref, cv_ref, fit_k,
-               sl_um / px_um, shape, bridges)
+               sl_um / px_um, shape, bridges, dir_lock=dir_lock)
 
     along_px = max(grow_along_um / px_um, 1.0)
     across_px = max(grow_across_um / px_um, 1.0)
@@ -811,6 +865,7 @@ def trace_iterative(
             kw.setdefault('dir_stride', dir_stride)
             kw.setdefault('dir_off', dir_off)
             kw.setdefault('dir_tol', dir_tol)
+            kw.setdefault('dir_lock', dir_lock)
             kw.setdefault('sl_um', sl_um)
             sub_chains, _sarc, sub_bridges = sarc.trace(sub, px_um, **kw)
             sub_bridge = {(min(a, b), max(a, b)) for a, b in sub_bridges}
