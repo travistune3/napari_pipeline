@@ -19,6 +19,7 @@ from .constants import LUT_PATH, PROJECT_DIR
 from .fret_tab import FretTab
 from .myofibril_tab import MyofibrilTab
 from .overlay_tabs import OverlayTabs
+from .pages import page as _page, page_of
 from .review_tab import SegReviewTab
 from .sarcomere_tab import SarcomereTab
 from .segment_tab import SegmentTab
@@ -39,30 +40,30 @@ def main():
     fret_tab._get_extra_params_fn = tab1._get_actin_filter_as_params
     fret_tab._apply_extra_params_fn = tab1._set_actin_filter_from_params
     fret_tab._on_pixel_size_changed_fn = tab1._on_pixel_size_changed
-    tabs.addTab(fret_tab, "FRET")
-    tabs.addTab(tab1, "Segmentation")
+    tabs.addTab(_page(fret_tab), "FRET")
+    tabs.addTab(_page(tab1), "Segmentation")
 
     tab2 = BatchTab(viewer, state, lut_eff, lut_force, tab1)
-    tabs.addTab(tab2, "Batch")
+    tabs.addTab(_page(tab2), "Batch")
 
     tab_review = SegReviewTab(viewer)
-    tabs.addTab(tab_review, "Review")
+    tabs.addTab(_page(tab_review), "Review")
     tab2.review_tab = tab_review
     tab_review.segment_tab = tab1
     tab_review.tabs = tabs
 
     tab3 = AnalysisTab(viewer, state)
-    tabs.addTab(tab3, "Analysis")
+    tabs.addTab(_page(tab3), "Analysis")
 
     tab_sarc = SarcomereTab(viewer)
-    tabs.addTab(tab_sarc, "Sarcomere")
+    tabs.addTab(_page(tab_sarc), "Sarcomere")
 
     tab_myo = MyofibrilTab(viewer)
-    tabs.addTab(tab_myo, "Myofibrils")
+    tabs.addTab(_page(tab_myo, scroll=False), "Myofibrils")
 
-    review_idx = tabs.indexOf(tab_review)
-    sarc_idx = tabs.indexOf(tab_sarc)
-    myo_idx = tabs.indexOf(tab_myo)
+    review_idx = tabs.indexOf(page_of(tab_review))
+    sarc_idx = tabs.indexOf(page_of(tab_sarc))
+    myo_idx = tabs.indexOf(page_of(tab_myo))
 
     # The Sarcomere and Myofibril tabs both own a stack of diagnostic overlay
     # layers and both drop them on the way out. Switching between the two is

@@ -13,6 +13,7 @@ from qtpy.QtWidgets import (
 )
 
 from .constants import DEFAULT_OUTPUT_DIR
+from .pages import page_of
 from .layers import (
     _ensure_image_layer, _ensure_labels_layer, _force_contrast_limits,
 )
@@ -313,7 +314,11 @@ class SegReviewTab(QWidget):
                 "check that the raw-images folder is set correctly.")
             return
         combo.setCurrentIndex(match_idx)
-        self.tabs.setCurrentWidget(self.segment_tab)
+        # The tab bar holds each tab wrapped in a scroll area, not the tab
+        # itself -- app._page. setCurrentWidget on the unwrapped tab is a
+        # silent no-op, which left this button loading the image behind a
+        # Review tab that never went away.
+        self.tabs.setCurrentWidget(page_of(self.segment_tab))
         self.segment_tab._on_load()
 
     # ------------------------------------------------------------------
