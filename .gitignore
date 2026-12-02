@@ -1,15 +1,7 @@
 # =============================================================================
-# Data directories (large raw/processed image files — not tracked)
+# Data (raw stacks, outputs, classifiers — LOCAL ONLY; project_template/ is the tracked example)
 # =============================================================================
-# Real project folders are LOCAL ONLY. They hold raw stacks, segmented output
-# and trained classifiers — tens of GB, and a single stack exceeds GitHub's
-# 100 MB file limit. `project_folder*` covers project_folder/,
-# project_folder_fall_2025/, project_folder_bella_summer_2026/ and any future
-# sibling. The tracked example of this layout is project_template/, which
-# contains no image data.
 project_folder*/
-
-# Any other directory of images/results, wherever it sits.
 images/
 !project_template/images/
 Force_verify/
@@ -19,29 +11,8 @@ notebooks/
 old_segmentation/
 2nd_project/
 bella_cf_decm_251014/
-
-# Local-only working material. The lab records (the mouse table, the
-# acquisition README) stay out — they are not ours to publish. AUDIT.md and the
-# runnable snippets are tracked, because deleted code's justification lives in
-# them: the reason Sholl analysis and the skeleton metrics are gone is recorded
-# in AUDIT.md and nowhere else, and an untracked file is one `git clean` from
-# taking that reasoning with it.
-docs/*
-!docs/AUDIT.md
-!docs/snippets/
-docs/snippets/*
-!docs/snippets/*.py
-# Subdirectories need their own negation: the rule above only reaches
-# .py at the top level of docs/snippets.  Scripts are tracked, their
-# outputs (CSVs, PNG crops) are not -- they regenerate from the scripts.
-!docs/snippets/*/
-docs/snippets/*/*
-!docs/snippets/*/*.py
 misc/
-
-# Belt and braces: these are always too large for git, wherever they appear.
-# (A pattern containing a slash is anchored to this file's directory, which is
-# why the "output/*" rule above never covered <project>/output/.)
+# Always too large for git, wherever they appear.
 *.pkl
 *_segmented.tiff
 
@@ -91,9 +62,6 @@ desktop.ini
 
 # =============================================================================
 # Scratch work & one-off diagnostics
-# -------
-# Convention: throwaway scripts, diagnostic dumps and their outputs go in
-# scratch/ so they can never be committed by accident.
 # =============================================================================
 scratch/
 scratchpad/
@@ -118,18 +86,7 @@ diagnostics/
 *.ipynb
 
 # =============================================================================
-# Claude Code
+# Claude Code — every note, audit, study and lab record lives in .claude/
 # =============================================================================
 CLAUDE.md
 /.claude
-
-# =============================================================================
-# Notes
-# -------
-# Tracked intentionally:
-#   project_folder/params.json                  — example FRET calibration parameters
-#   project_folder/images/genotype_*/\.gitkeep  — folder scaffolding
-#   napari_pipeline/Fret_LUT/                   — FRET force lookup table
-# User project folders live outside this repo entirely.
-# classifier.pkl is excluded (too large for git).
-# =============================================================================
