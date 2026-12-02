@@ -16,5 +16,4 @@ dependencies:
     - pandas
     - matplotlib
     - seaborn
-    - skan
     - astropy

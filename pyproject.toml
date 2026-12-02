@@ -17,12 +17,9 @@ dependencies = [
     "tifffile",
     "pandas",
     "matplotlib",
-    # seaborn backs every histogram/KDE plot in the Analysis tab; skan and
-    # astropy back its ECM-topology and clustering metrics. All three are
-    # imported unconditionally at plot time, so none of them is optional
-    # given the README's plain `pip install -e .`.
+    # seaborn draws the Analysis tab's histogram/KDE plots. astropy supplies
+    # Ripley's K; without it the adhesion clustering metrics come out NaN.
     "seaborn",
-    "skan",
     "astropy",
 ]
 
