@@ -17,9 +17,8 @@ RAW_DIR = PROJECT_DIR / 'images'
 PARAMS_PATH = PROJECT_DIR / 'params.json'
 DEFAULT_OUTPUT_DIR = PROJECT_DIR / 'output'
 
-# Maximum force reported per pixel (pN). Above this the FRET-force LUT is
-# read on its near-vertical bottom, where a few counts of noise map to tens
-# of pN; those pixels are reported as unmeasurable instead. 0 disables.
+# Maximum force reported per pixel (pN); pixels above it are reported as
+# unmeasurable. 0 disables. Rationale: fret.eff_floor_from_force_ceiling.
 DEFAULT_FORCE_CEILING_PN = 7.0
 
 # Layer name mappings

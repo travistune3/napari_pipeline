@@ -31,13 +31,14 @@ cd /path/to/my_experiment
 napari-pipeline
 ```
 
-[`project_template/README.md`](project_template/README.md) documents every file
-in a project folder: `params.json`, `metadata.csv` and the batch outputs.
+[`project_template/PROJECT_GUIDE.md`](project_template/PROJECT_GUIDE.md)
+documents every file in a project folder: `params.json`, `metadata.csv` and
+the batch outputs.
 
 ## First time through
 
 1. **FRET tab**: set bleed-through / G factor and the channel layout, then **Save Parameters**.
-2. **Segmentation tab**: **Start Review Session**, paint example pixels per class on a few images, **Train Now**.
+2. **Segmentation tab**: **Start Review Session**, paint example pixels per class on a few images (for ECM include faint signal under cells — see the guide's caveats), **Train Now**.
 3. Check the prediction overlays, annotate and retrain until they look right, then **Save Model**.
 4. **Batch tab**: confirm the file list, **Run Batch**.
 5. **Review tab**: scroll through the segmented outputs to sanity-check them.

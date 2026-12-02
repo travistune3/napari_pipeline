@@ -12,7 +12,7 @@ class PipelineState:
     filepath: Path = None
     mouse_id: str = ''
     genotype: str = ''
-    raw_stack: np.ndarray = None       # (Z, 5, H, W)
+    raw_stack: np.ndarray = None       # (Z, C, H, W)
     projected: dict = None              # channel_name -> 2D array
     fret_params: dict = field(default_factory=lambda: {
         'abt': 0.05338, 'dbt': 0.3769, 'G': 1.725, 'venus_thres': 100, 'leave_neg': False

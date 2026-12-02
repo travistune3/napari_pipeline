@@ -29,10 +29,15 @@ napari-pipeline            # or: python /path/to/repo/pipeline.py
 
 ## Input images
 
-`.tif` z-stacks shaped **(Z, channel, height, width)**. Every image inside one
-genotype folder must have the same height and width, since they are stacked
-into a single output file per genotype — the batch will stop and name the
-offending files otherwise.
+`.tif` z-stacks shaped **(Z, channel, height, width)**, or single planes
+shaped **(channel, height, width)**; a single plane is used as it is, with no
+projection. Any other shape, or too few channels for the channel map, stops
+with an error naming the shape. Do not mix single planes and stacks in one
+comparison: a projection averages over depth and a plane does not.
+
+Every image inside one genotype folder must have the same height and width,
+since they are stacked into a single output file per genotype — the batch will
+stop and name the offending files otherwise.
 
 ## `params.json`
 
@@ -44,8 +49,8 @@ tab and press **Save Parameters** rather than by hand.
 | `abt`, `dbt`, `G` | acceptor/donor bleed-through and G factor, from your calibration |
 | `venus_thres` | minimum acceptor intensity; below it a pixel is not measurable |
 | `leave_neg` | keep negative efficiencies instead of clipping to 0 |
-| `background_subtract` | mode-based subtraction on the three FRET channels only. Turn **off** for data already offset-corrected |
-| `force_ceiling_pn` | max reportable force (default 7.0). Above it the LUT is read on its near-vertical bottom where noise becomes tens of pN, so those pixels report NaN. `0` disables |
+| `background_subtract` | mode-based subtraction of the camera offset, per z-slice, on **every** channel. Harmless on data already offset-corrected (the mode is then ~0). Changing it changes the classifier's inputs, so retrain afterwards |
+| `force_ceiling_pn` | max reportable force (default 7.0, the top of the published vinculin load range for this sensor). Pixels above it report NaN, not a capped value. It is a choice, not a limit of the LUT — see the force caveat below. `0` disables, and near-zero efficiencies then read as tens of pN |
 | `channels` | which stack index is which channel (see below) |
 | `pixel_size_um` | isotropic µm/px — **read it off your acquisition metadata, it is not auto-detected**. Every physical feature scale and size threshold is pegged to it |
 | `mouse_id_regex` | optional; a regex (or list) whose first group is the mouse ID, if your filenames match neither built-in pattern |
@@ -105,10 +110,13 @@ bottoms out at 0.0986 pN so a real force is never exactly zero:
 
 ## Before you trust the numbers
 
-- **Force is reported only in the sensor's useful band.** Below the efficiency
-  matching `force_ceiling_pn` the LUT is near-vertical, so those pixels are
-  `NaN` (not measurable), never zero. Check the `Adhesion Force Coverage`
-  metric: a low value means that image's force numbers are mostly unmeasured.
+- **Force above `force_ceiling_pn` is censored, not measured.** Those pixels
+  are `NaN` (not measurable), never zero, and they are the *highest*-force
+  pixels — so mean and median force, which use only the measurable pixels,
+  are biased low wherever many were censored, and more so in a group with
+  more high-tension adhesions. Check the `Adhesion Force Coverage` metric,
+  and before reporting a force difference re-run at a higher ceiling (e.g.
+  10 pN) to see whether it holds.
 - **The statistical unit is the mouse.** Images and adhesions are repeated
   measures; testing on pooled adhesions reports tiny p-values for differences
   that do not exist between animals. Keep the Analysis tab's **Analysis level**
@@ -119,6 +127,11 @@ bottoms out at 0.0986 pN so a real force is never exactly zero:
   the real factor in `metadata.csv`.
 - **ECM-derived metrics need a real matrix stain.** With `ecm_is_real: false`
   the ECM mask follows whatever the proxy channel contains.
+- **Paint the faint ECM, not just the bright fibres.** When annotating ECM,
+  include dim matrix signal, especially underneath cells. A classifier trained
+  only on bright ECM against empty background rarely marks ECM under cells,
+  and every ECM-derived metric inherits that. In the Review tab, an ECM mask
+  that stops at every cell edge is the sign of it.
 - **Retrain the classifier when the projection or acquisition changes.** Its
   features are computed from the projected images; a model from an older
   feature set is refused at load with a "please retrain" message.

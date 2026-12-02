@@ -58,10 +58,11 @@ class FretTab(QWidget):
         self.bg_sub_cb = QCheckBox()
         self.bg_sub_cb.setChecked(True)
         self.bg_sub_cb.setToolTip(
-            "Mode-based background subtraction on the three FRET channels "
-            "(clover / sensitized emission / ruby) before correction. "
-            "Does not touch the collagen, actinin, or nuclei channels. "
-            "Uncheck for data that is already offset-corrected.")
+            "Mode-based subtraction of the camera offset, per z-slice, on "
+            "every channel: the three FRET channels before correction, and "
+            "collagen / actinin / nuclei before projection. Harmless on data "
+            "that is already offset-corrected (the mode is then ~0). Changing "
+            "it changes the classifier's inputs, so retrain afterwards.")
         fret_layout.addRow("background_subtract:", self.bg_sub_cb)
 
         self.force_ceiling_spin = QDoubleSpinBox()
@@ -70,13 +71,14 @@ class FretTab(QWidget):
         self.force_ceiling_spin.setSingleStep(0.5)
         self.force_ceiling_spin.setValue(DEFAULT_FORCE_CEILING_PN)
         self.force_ceiling_spin.setToolTip(
-            "Maximum force reported per pixel, in pN. The FRET-force LUT is "
-            "near-vertical below E≈0.1 (E=0.05 → 12.9 pN, E=0 → 64.1 pN), so "
-            "pixels with almost no sensor signal otherwise read as enormous "
-            "forces. Pixels below the corresponding efficiency are reported "
-            "as unmeasurable (NaN) instead of being capped. Published "
-            "vinculin loads for this sensor are 1–6 pN, so 7 pN keeps the "
-            "usable band and discards the asymptote. 0 disables the ceiling.")
+            "Maximum force reported per pixel, in pN. Pixels above it are "
+            "reported as unmeasurable (NaN), not capped. Without a ceiling "
+            "the FRET-force LUT reads efficiencies near zero as tens of pN "
+            "(E=0.05 → 12.9 pN, E=0 → 64.1 pN). The default is the top of "
+            "the published vinculin load range for this sensor (1–6 pN); it "
+            "is a choice, not a limit of the LUT. Censored pixels are the "
+            "highest-force ones, so a lower ceiling biases mean force down "
+            "— check Adhesion Force Coverage. 0 disables the ceiling.")
         fret_layout.addRow("Max reportable force (pN):", self.force_ceiling_spin)
 
         param_row = QHBoxLayout()

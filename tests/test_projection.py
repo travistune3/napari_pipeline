@@ -5,12 +5,16 @@ Contracts guarded here:
   * projections are a mean over Z, so classifier features do not scale with
     slice count
   * the camera offset is removed from every channel
+  * a (C, H, W) plane is a one-slice stack; any other shape is refused
+  * a file's own axis labels decide its layout when it has them
 """
 import numpy as np
 import pytest
+import tifffile
 
 from napari_pipeline.projection import (
-    _fret_weighted_mean, project_actinin, project_channels,
+    _fret_weighted_mean, as_zcyx, project_actinin, project_channels,
+    read_stack,
 )
 
 CF_CHANNELS = {'clover': 0, 'fret': 4, 'ruby': 3, 'ecm': 4,
@@ -163,3 +167,80 @@ def test_subtraction_is_a_noop_on_already_corrected_data(lut):
     on = project_channels(stack, background_subtract=True, **common)['collagen']
     off = project_channels(stack, background_subtract=False, **common)['collagen']
     np.testing.assert_allclose(on, off, rtol=1e-5, atol=1.0)
+
+
+# -- input shape --------------------------------------------------------
+
+def test_a_plane_projects_like_a_one_slice_stack(lut):
+    lut_eff, lut_force = lut
+    stack = _synthetic_stack(1)
+    kwargs = dict(fret_params=FRET_PARAMS, lut_eff=lut_eff, lut_force=lut_force,
+                  channel_map=CF_CHANNELS)
+    plane = project_channels(stack[0], **kwargs)
+    one = project_channels(stack, **kwargs)
+    assert plane.keys() == one.keys()
+    for k in one:
+        np.testing.assert_array_equal(plane[k], one[k])
+
+
+def test_as_zcyx_leaves_a_stack_alone():
+    stack = _synthetic_stack(3)
+    assert as_zcyx(stack, CF_CHANNELS) is stack
+
+
+@pytest.mark.parametrize('shape', [
+    (32, 32),             # a bare 2-D image
+    (2, 3, 5, 32, 32),    # 5-D
+    (3, 32, 32),          # a single-channel z-stack: too few channels
+])
+def test_as_zcyx_refuses_shapes_it_cannot_read(shape):
+    with pytest.raises(ValueError):
+        as_zcyx(np.zeros(shape, dtype=np.uint16), CF_CHANNELS)
+
+
+def test_as_zcyx_refuses_channels_last():
+    with pytest.raises(ValueError, match='channel'):
+        as_zcyx(np.zeros((32, 32, 5), dtype=np.uint16), CF_CHANNELS)
+
+
+def test_as_zcyx_refuses_a_stack_with_too_few_channels():
+    with pytest.raises(ValueError, match='index 4'):
+        as_zcyx(np.zeros((6, 3, 32, 32), dtype=np.uint16), CF_CHANNELS)
+
+
+def _write(tmp_path, arr, axes=None):
+    p = tmp_path / 'img.tif'
+    if axes is None:
+        tifffile.imwrite(p, arr)
+    else:
+        tifffile.imwrite(p, arr, imagej=True, metadata={'axes': axes})
+    return p
+
+
+def test_read_stack_takes_a_labelled_stack_as_is(tmp_path):
+    stack = _synthetic_stack(4)
+    np.testing.assert_array_equal(
+        read_stack(_write(tmp_path, stack, 'ZCYX'), CF_CHANNELS), stack)
+
+
+def test_read_stack_gives_a_labelled_plane_one_slice(tmp_path):
+    plane = _synthetic_stack(1)[0]
+    out = read_stack(_write(tmp_path, plane, 'CYX'), CF_CHANNELS)
+    assert out.shape == (1,) + plane.shape
+    np.testing.assert_array_equal(out[0], plane)
+
+
+def test_read_stack_refuses_a_labelled_single_channel_stack(tmp_path):
+    """Shape alone would read these 8 slices as 8 channels."""
+    zyx = np.zeros((8, 32, 32), dtype=np.uint16)
+    with pytest.raises(ValueError, match='no channel axis'):
+        read_stack(_write(tmp_path, zyx, 'ZYX'), CF_CHANNELS)
+
+
+def test_read_stack_falls_back_to_shape_when_unlabelled(tmp_path):
+    stack = _synthetic_stack(2)
+    np.testing.assert_array_equal(
+        read_stack(_write(tmp_path, stack), CF_CHANNELS), stack)
+    with pytest.raises(ValueError, match='channels-last'):
+        read_stack(_write(tmp_path, np.zeros((32, 32, 5), np.uint16)),
+                   CF_CHANNELS)

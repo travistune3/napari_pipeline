@@ -44,6 +44,84 @@ from .fret import (
 )
 
 
+def _channels_needed(channel_map):
+    cm = channel_map if channel_map is not None else default_channel_map()
+    return max(v for k, v in cm.items()
+               if k != 'ecm_is_real' and isinstance(v, (int, np.integer))) + 1
+
+
+def as_zcyx(stack, channel_map=None):
+    """
+    Return a raw image as a (Z, C, H, W) array, or raise ValueError.
+
+    Shape alone decides, so this is the fallback for arrays whose axes are
+    unlabelled; :func:`read_stack` uses the file's own axis labels first.
+    A 4-D array is (Z, C, H, W); a 3-D array is a single (C, H, W) plane and
+    gains a Z axis of length 1, so its projection is that plane.  The channel
+    axis must be shorter than both image axes, which rejects channels-last
+    data, and long enough for the highest index in ``channel_map``.  A
+    single-channel (Z, H, W) stack with at least that many slices cannot be
+    told from a plane by shape; only axis labels catch it.
+    """
+    needed = _channels_needed(channel_map)
+    arr = np.asarray(stack)
+    if arr.ndim == 3:
+        arr = arr[np.newaxis]
+    elif arr.ndim != 4:
+        raise ValueError(
+            f"expected a (Z, C, H, W) stack or a (C, H, W) plane, "
+            f"got shape {arr.shape}")
+    n_c, h, w = arr.shape[1:]
+    if not n_c < min(h, w):
+        raise ValueError(
+            f"shape {np.shape(stack)} does not read as (Z, C, H, W) or "
+            f"(C, H, W): the channel axis is not the short one. Is the image "
+            f"stored channels-last?")
+    if n_c < needed:
+        raise ValueError(
+            f"image has {n_c} channel(s) (shape {np.shape(stack)}) but the "
+            f"channel map uses index {needed - 1}; check the axis order and "
+            f"the channel map")
+    return arr
+
+
+def read_stack(path, channel_map=None):
+    """
+    Read a raw TIF as a (Z, C, H, W) array, or raise ValueError.
+
+    When the file labels its axes (ImageJ and OME TIFFs do), the labels
+    decide: Z and C are moved into place, a missing Z becomes length 1, and
+    a missing C, or any other axis longer than 1, is refused.  Unlabelled
+    files fall back to :func:`as_zcyx`.
+    """
+    import tifffile
+    with tifffile.TiffFile(str(path)) as tf:
+        series = tf.series[0]
+        axes = series.axes
+        arr = series.asarray()
+    if set(axes) <= set('ZCYXTS') and {'Y', 'X', 'C'} <= set(axes):
+        for extra in 'TS':
+            if extra in axes:
+                i = axes.index(extra)
+                if arr.shape[i] != 1:
+                    raise ValueError(
+                        f"{path}: axis {extra} has length {arr.shape[i]} "
+                        f"(axes {axes}, shape {arr.shape}); expected Z, C, Y, X")
+                arr = arr.take(0, axis=i)
+                axes = axes[:i] + axes[i + 1:]
+        if 'Z' not in axes:
+            arr, axes = arr[np.newaxis], 'Z' + axes
+        arr = np.transpose(arr, [axes.index(a) for a in 'ZCYX'])
+    elif {'Y', 'X'} <= set(axes) and 'C' not in axes and 'Q' not in axes:
+        raise ValueError(
+            f"{path}: axes {axes} have no channel axis; the pipeline needs a "
+            f"multi-channel image")
+    try:
+        return as_zcyx(arr, channel_map)
+    except ValueError as e:
+        raise ValueError(f"{path}: {e}") from None
+
+
 def estimate_alphas(col_zyx, actin_zyx,
                     col_percentile=75, actin_upper_percentile=50,
                     ratio_percentile=50, min_col_signal=50):
@@ -277,7 +355,7 @@ def project_channels(stack_zcyx, fret_params, lut_eff, lut_force,
 
     Parameters
     ----------
-    stack_zcyx : (Z, C, H, W) ndarray
+    stack_zcyx : (Z, C, H, W) ndarray, or a (C, H, W) plane — see :func:`as_zcyx`
     fret_params : dict  -- keys: abt, dbt, G, venus_thres, leave_neg
     lut_eff, lut_force : ndarray  -- force lookup table arrays
     actin_filter : str  -- 'none', 'percentile', 'local_otsu', or 'multiotsu'
@@ -306,9 +384,9 @@ def project_channels(stack_zcyx, fret_params, lut_eff, lut_force,
         data that is already offset-corrected: the mode is then ~0 and the
         subtraction is a no-op (this is the case for the CM dataset).
     force_ceiling_pn : float
-        Maximum reportable force in pN.  Efficiencies mapping above it sit on
-        the near-vertical bottom of the LUT where a few counts of noise read
-        as tens of pN, so they are reported as NaN instead.  ``0`` disables.
+        Maximum reportable force in pN; efficiencies mapping above it are
+        reported as NaN.  ``0`` disables.  See
+        :func:`~napari_pipeline.fret.eff_floor_from_force_ceiling`.
 
     Returns
     -------
@@ -327,6 +405,7 @@ def project_channels(stack_zcyx, fret_params, lut_eff, lut_force,
     ch_actin     = cm['actinin']
     ch_nuclei    = cm.get('nuclei')
     ecm_is_real  = cm.get('ecm_is_real', True)
+    stack_zcyx = as_zcyx(stack_zcyx, cm)
 
     if z_sharpness_trim:
         stack_zcyx = trim_z_by_sharpness(stack_zcyx)

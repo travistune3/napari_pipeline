@@ -101,12 +101,17 @@ def eff_floor_from_force_ceiling(force_ceiling_pn, lut_eff, lut_force):
     """
     Efficiency below which the force LUT is not trusted, from a max force.
 
-    The LUT is near-vertical at low efficiency (E=0.05 -> 12.9 pN,
-    E=0.01 -> 37.9 pN, E=0 -> 64.1 pN), so a few counts of donor noise read as
-    tens of pN.  Callers pick a maximum *reportable* force — the top of the
-    band the sensor is actually calibrated for — and everything below the
-    corresponding efficiency is reported as "not measurable" (NaN) rather than
-    as an enormous force.
+    The LUT steepens without limit as efficiency falls (E=0.05 -> 12.9 pN,
+    E=0.01 -> 37.9 pN, E=0 -> 64.1 pN), so near E=0 a few counts of donor
+    noise read as tens of pN.  Everything below the efficiency matching the
+    ceiling is reported as "not measurable" (NaN), never as a large force.
+
+    Where the ceiling sits is a choice about the biology, not a property of
+    the LUT: an efficiency error moves the force by the same fraction at 7 pN
+    as at 1 pN, and the steep part begins above 10 pN.  The default is the
+    top of the published vinculin load range for this sensor.  The censored
+    pixels are the highest-force ones, so any statistic over the measurable
+    pixels is biased low by however many were censored.
 
     Parameters
     ----------
@@ -226,8 +231,7 @@ def fret_correct(idd, dxam, iaa, abt, dbt, G, venus_thres,
     lut_force : np.ndarray, optional
         1D force values from force LUT.
     eff_floor : float
-        Efficiency at or below which force is reported as NaN rather than
-        read off the near-vertical bottom of the LUT.  See
+        Efficiency at or below which force is reported as NaN.  See
         :func:`eff_floor_from_force_ceiling`.
     sat_mask : np.ndarray bool, optional
         Pre-computed camera-saturation mask.  Pass this when the inputs have

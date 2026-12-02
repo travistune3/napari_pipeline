@@ -7,7 +7,6 @@ import warnings
 from pathlib import Path
 
 import numpy as np
-import tifffile
 from napari.qt.threading import thread_worker
 from qtpy.QtCore import Qt, QTimer
 from qtpy.QtWidgets import (
@@ -18,7 +17,7 @@ from qtpy.QtWidgets import (
 from napari_pipeline.pixel_classifier import (
     PixelClassifier, CLASS_NAMES,
 )
-from napari_pipeline.projection import project_channels
+from napari_pipeline.projection import project_channels, read_stack
 from napari_pipeline.segmentation import (
     postprocess_pipeline, scale_px_area, scale_px_linear,
 )
@@ -565,7 +564,7 @@ class SegmentTab(QWidget):
 
         @thread_worker
         def _do_load():
-            stack = tifffile.imread(str(filepath))
+            stack = read_stack(filepath, channel_map)
             result = project_channels(stack, fret_params, lut_eff, lut_force,
                                       actin_filter=actin_filter,
                                       filter_params=filter_params,
@@ -746,21 +745,24 @@ class SegmentTab(QWidget):
         collagen_suppress = self.collagen_suppress_cb.isChecked()
         channel_map       = self.fret_tab.get_channel_map()
         z_sharpness_trim  = self.fret_tab.z_sharpness_trim_cb.isChecked()
+        bg_subtract       = self.fret_tab.bg_sub_cb.isChecked()
+        force_ceiling     = self.fret_tab.get_force_ceiling_pn()
 
         self.review_next_btn.setEnabled(False)
         self.review_prev_btn.setEnabled(False)
 
         @thread_worker
         def _do_review_load():
-            import tifffile as _tf
-            stack  = _tf.imread(str(filepath))
+            stack  = read_stack(filepath, channel_map)
             result = project_channels(stack, fret_params, lut_eff, lut_force,
                                       actin_filter=actin_filter,
                                       filter_params=filter_params,
                                       apply_post_correction=post_correction,
                                       collagen_suppress=collagen_suppress,
                                       channel_map=channel_map,
-                                      z_sharpness_trim=z_sharpness_trim)
+                                      z_sharpness_trim=z_sharpness_trim,
+                                      background_subtract=bg_subtract,
+                                      force_ceiling_pn=force_ceiling)
             col_2d   = result['collagen'].astype(np.float32)
             actin_2d = result['actinin'].astype(np.float32)
             nuclei_2d = result.get('nuclei')

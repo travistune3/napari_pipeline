@@ -20,7 +20,7 @@ import tifffile
 from pathlib import Path
 from concurrent.futures import ProcessPoolExecutor, as_completed
 
-from .projection import project_channels
+from .projection import project_channels, read_stack
 from .segmentation import (
     postprocess_pipeline, REFERENCE_PIXEL_SIZE_UM,
     scale_px_area, scale_px_linear,
@@ -100,8 +100,6 @@ def _process_one(file_info, params):
     lut_eff = _WORKER_STATE['lut_eff']
     lut_force = _WORKER_STATE['lut_force']
 
-    stack = tifffile.imread(str(file_info['path']))
-
     fret_params = {
         'abt':         params.get('abt', 0.0),
         'dbt':         params.get('dbt', 0.0),
@@ -111,6 +109,7 @@ def _process_one(file_info, params):
     }
 
     ch_map = params.get('channel_map') or channel_map_from_params(params)
+    stack = read_stack(file_info['path'], ch_map)
     projected = project_channels(
         stack, fret_params, lut_eff, lut_force,
         actin_filter=params.get('actin_filter', 'none'),
@@ -346,8 +345,6 @@ def process_single_file(filepath, params, lut_eff, lut_force, seg_model_path=Non
     result : np.ndarray
         (H, W, 7) float32 array matching analysis_pipeline.py format.
     """
-    stack = tifffile.imread(str(filepath))  # (Z, 5, H, W)
-
     # The image's own metadata is the authority on pixel size unless
     # params.json overrides it; see resolve_pixel_size_um.
     params = {**params, 'pixel_size_um': resolve_pixel_size_um(filepath, params)}
@@ -361,6 +358,7 @@ def process_single_file(filepath, params, lut_eff, lut_force, seg_model_path=Non
     }
 
     ch_map = params.get('channel_map') or channel_map_from_params(params)
+    stack = read_stack(filepath, ch_map)
     projected = project_channels(
         stack, fret_params, lut_eff, lut_force,
         actin_filter=params.get('actin_filter', 'none'),
