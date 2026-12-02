@@ -1,24 +1,23 @@
 # -*- coding: utf-8 -*-
 """Hand-drawn fibril axes: the grid, the authority, and the guarantee.
 
-`napari_pipeline.dir_hints` exists because both halves of AUDIT §21.8-§21.12
-route through one array, `dir_map`: where myofibrils run in parallel their
-lateral packing lands in the same spectral band as the striation, so the
-argmax can name the packing direction and `trace`'s ``direction`` rule then
-*endorses* a chain laid across the bundle; and where the map is NaN -- 67% of
-chains, §21.10 -- nothing constrains at all.
+`napari_pipeline.dir_hints` exists because two failures route through one
+array, `dir_map`: where myofibrils run in parallel their lateral packing lands
+in the same spectral band as the striation, so the argmax can name the packing
+direction and `trace`'s ``direction`` rule then *endorses* a chain laid across
+the bundle; and where the map is NaN nothing constrains at all.
 
 What is pinned here, in the order it matters:
 
 * **``dir_lock=None`` changes not one link.** The same guarantee ``history``
-  and ``record`` already carry: the audited path stays the audited path.
+  and ``record`` already carry: the unhinted path is untouched.
 * **the raster lands on `fibril_direction`'s own grid**, to the cell, or a
   hint governs the wrong patches;
-* **a locked patch is absolute**: ``dir_yields`` does not fire against it
-  (§21.12), it speaks where the spectrum is NaN, and it speaks where no patch
-  is *centred* -- the deliberate departure from §20.15's rescue-only
-  contract, which is the half of the fix that reaches the two thirds of the
-  image the spectrum has no opinion about.
+* **a locked patch is absolute**: ``dir_yields`` does not fire against it,
+  it speaks where the spectrum is NaN, and it speaks where no patch
+  is *centred* -- the deliberate departure from the map's rescue-only
+  contract, which is what reaches the parts of the image the spectrum has no
+  opinion about.
 """
 
 import numpy as np
@@ -61,7 +60,7 @@ def test_a_cells_angle_is_its_segments_tangent():
     """One convention: atan2(dy, dx) mod 180, as `myofibril._ang`.
 
     Mixing this with `regionprops`' row-axis convention silently inverted the
-    perpendicularity rule once already (§20.2).
+    perpendicularity rule once already.
     """
     for (p0, p1), want in ((([64, 0], [64, 300]), 0.0),      # along a row
                            (([0, 96], [300, 96]), 90.0),     # down a column
@@ -113,7 +112,7 @@ def test_merge_overwrites_only_where_locked_and_never_mutates():
 
 
 def test_merge_with_no_map_at_all_makes_the_hints_the_whole_map():
-    """§21.10: two thirds of chains sit where the spectrum says nothing."""
+    """Most chains sit where the spectrum says nothing."""
     ang = np.full((3, 3), 30.0, np.float32)
     lock = np.zeros((3, 3), bool)
     lock[1, 1] = True
@@ -150,7 +149,7 @@ def _locked_map(shape, cells, angle):
 
 
 def test_dir_lock_none_changes_not_one_link():
-    """The audited path stays the audited path."""
+    """The unhinted path is untouched."""
     objs = _objs(_row(8))
     a = sarc.trace(objs, PX, shape=(320, 320))
     b = sarc.trace(objs, PX, shape=(320, 320), dir_lock=None)
@@ -169,7 +168,7 @@ def test_a_lock_without_the_map_it_was_merged_into_is_refused():
 
 
 def test_a_locked_patch_vetoes_even_though_the_chain_disagrees_with_it():
-    """§21.12, and the behaviour most likely to regress.
+    """The behaviour most likely to regress.
 
     ``dir_yields`` lets a chain overrule the direction map when the chain
     *disagrees* with it — which is also the signature of a chain running the
@@ -193,7 +192,7 @@ def test_a_locked_patch_vetoes_even_though_the_chain_disagrees_with_it():
 
 
 def test_a_locked_patch_speaks_where_the_map_is_nan_and_off_centre():
-    """The §20.15 departure, stated as a test.
+    """The departure from rescue-only, stated as a test.
 
     ``dir_offset`` normally returns NaN when no patch is *centred* on the
     link, so a covering patch can only overrule a veto and never create one.

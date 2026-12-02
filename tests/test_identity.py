@@ -1,11 +1,10 @@
 """Mouse identity and pixel size — the metadata that makes results meaningful.
 
-Findings guarded here — see docs/AUDIT.md:
-  F5  the statistical unit is the mouse; losing mouse_id silently
-      pseudoreplicates by ~700x and turns p = 0.86 into p = 2e-9
-  F7  the single mouse-ID pattern matched no filename in the CF project, and
-      mouse_id was 'unknown' for the entire dataset without any warning
-  P16 pixel size, now read from the image's own metadata
+Contracts guarded here:
+  * the statistical unit is the mouse; losing mouse_id silently
+    pseudoreplicates, so an 'unknown' ID must be visible
+  * both real filename layouts parse to a mouse ID
+  * pixel size is read from the image's own metadata
 """
 import numpy as np
 import pytest
@@ -18,7 +17,7 @@ from napari_pipeline.batch import (
 from napari_pipeline.segmentation import REFERENCE_PIXEL_SIZE_UM
 
 
-# -- F7: both real filename layouts ----------------------------------------
+# -- both real filename layouts ----------------------------------------
 
 @pytest.mark.parametrize('name,expected', [
     ('20240403_1819_1819_2_CM_CS1.tif', '1819'),    # cardiomyocyte
@@ -32,7 +31,7 @@ def test_both_shipped_filename_layouts_parse(name, expected):
 
 
 def test_unparseable_name_is_flagged_not_silently_dropped():
-    """'unknown' must be visible: it is what F5 looks like when it recurs."""
+    """'unknown' must be visible: it is what losing the mouse looks like."""
     assert parse_mouse_id('some_random_file.tif') == 'unknown'
 
 
@@ -52,7 +51,7 @@ def test_default_patterns_do_not_cross_match():
     assert re.search(cf, '20240403_1819_1819_2_CM_CS1.tif') is None
 
 
-# -- P16: pixel size from image metadata -----------------------------------
+# -- pixel size from image metadata -----------------------------------
 
 def _write_tif(path, pixel_size_um=None, unit='micron'):
     data = np.zeros((4, 4), dtype=np.uint16)

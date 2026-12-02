@@ -1,15 +1,14 @@
 # -*- coding: utf-8 -*-
 """The Myofibril tab must not rebuild the scenegraph, and must not recompute.
 
-Mirrors `tests/test_sarcomere_layers.py`, for the same reason: running a
-detection, changing a parameter and running again used to remove every layer
-and add it back inside one callback, which on Windows came back as
+Mirrors `tests/test_sarcomere_layers.py`, for the same reason: removing every
+layer and adding it back inside one callback is, on Windows,
 
     OSError: exception: access violation reading 0x000000000000001C
 
-from inside vispy's glDrawArrays. The layer helpers this tab uses are now the
-shared ones in `ui/layers.py`, so these tests and the Sarcomere tab's are
-guarding one implementation between them.
+from inside vispy's glDrawArrays. The layer helpers this tab uses are the
+shared ones in `ui/layers.py`, so these tests and the Sarcomere tab's guard
+one implementation between them.
 
 Plus the contract that is specific to this tab: **scrubbing the iteration
 timeline recomputes nothing.** The whole claim of the timeline is that you are
@@ -244,8 +243,8 @@ def test_changing_stage_adds_and_removes_nothing():
 def test_the_ridge_angle_layer_is_built_but_starts_hidden():
     """A per-pixel field: drawing all of it is unreadable, so it is opt-in.
 
-    It exists at all because `stage1` has computed `resp_ang` since §20.12 and
-    nothing in the codebase has ever looked at it.
+    It exists so the per-pixel ridge angle `stage1` computes can be checked
+    by eye.
     """
     tab = _tab()
     _run(tab)
@@ -517,9 +516,9 @@ def test_every_tracer_parameter_is_reachable_from_the_tab():
 def test_a_released_link_is_drawn_as_a_segment_not_a_zero_length_path():
     """A degenerate path is invisible AND is bad geometry for a Shapes layer.
 
-    `released` used to carry only the disputed disk, so the layer drew
-    ``P[[o, o]]`` -- a path from a point to itself. It showed nothing and put
-    zero-length primitives into vispy.
+    If `released` carried only the disputed disk the layer would draw
+    ``P[[o, o]]`` -- a path from a point to itself, showing nothing and
+    putting zero-length primitives into vispy.
     """
     long_ = [(60.0, 20.0 + k * S) for k in range(6)]
     short = [(60.0 + k * S, 20.0 + 7 * S) for k in range(4)]

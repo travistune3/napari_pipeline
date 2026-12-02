@@ -1,9 +1,10 @@
 """Projection: depth invariance, and the no-valid-signal NaN path.
 
-Findings guarded here — see docs/AUDIT.md:
-  F1  projection weights ignored the FRET exclusion mask
-  P3  sum projection made every classifier feature scale with slice count;
-      ECM mask fraction tracked stack depth at rho = +0.80
+Contracts guarded here:
+  * projection weights are masked by the FRET exclusion mask
+  * projections are a mean over Z, so classifier features do not scale with
+    slice count
+  * the camera offset is removed from every channel
 """
 import numpy as np
 import pytest
@@ -33,7 +34,7 @@ def _synthetic_stack(n_z, seed=0):
     return stack
 
 
-# -- P3: depth invariance --------------------------------------------------
+# -- depth invariance --------------------------------------------------
 
 @pytest.mark.parametrize('channel', ['collagen', 'actinin', 'clover', 'nuclei'])
 def test_projection_does_not_scale_with_stack_depth(channel, lut):
@@ -74,7 +75,7 @@ def test_project_actinin_is_a_mean_over_z():
     assert proj == pytest.approx(np.full((8, 8), 250.0))   # mean, not 7x250
 
 
-# -- F1 / the NaN path -----------------------------------------------------
+# -- the NaN path -----------------------------------------------------
 
 def test_weighted_mean_returns_nan_where_all_weight_is_zero():
     """Zero total weight means 'no valid slice anywhere', which is not E=0.
@@ -96,7 +97,7 @@ def test_weighted_mean_respects_the_weights():
 
 
 def test_excluded_voxels_cannot_vote(lut):
-    """F1. Weighting must be masked by the FRET validity mask.
+    """Weighting must be masked by the FRET validity mask.
 
     With venus_thres above every acceptor value, nothing is measurable, so the
     projected force must be entirely NaN rather than a confident zero.
@@ -129,11 +130,11 @@ def test_projection_returns_every_documented_key(lut):
             'nuclei'} <= set(result)
 
 
-# -- P2: the camera offset is removed from every channel -------------------
+# -- the camera offset is removed from every channel -------------------
 
 @pytest.mark.parametrize('channel', ['collagen', 'actinin', 'clover', 'nuclei'])
 def test_background_subtraction_removes_the_camera_offset(channel, lut):
-    """P2. The synthetic stack carries a 500-count offset on every channel.
+    """The synthetic stack carries a 500-count offset on every channel.
 
     With subtraction on, the projected background must sit near zero; with it
     off, near the offset. The offset is a per-acquisition constant that the

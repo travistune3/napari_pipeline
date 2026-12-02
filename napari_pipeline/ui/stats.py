@@ -162,7 +162,7 @@ def provenance_notes(output_dir):
 def _read_manifest(seg_path, n_slices):
     """Per-slice identity records for a *_segmented.tiff.
 
-    Prefers the manifest written by run_batch; falls back to the older
+    Prefers the manifest written by run_batch; falls back to the
     .filenames.txt sidecar (parsing the mouse ID out of the filename), and
     finally to placeholder records so an unlabelled stack still loads.
     """

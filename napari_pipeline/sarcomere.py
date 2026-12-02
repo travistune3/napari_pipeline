@@ -3,39 +3,38 @@
 
 **Exploratory. Not part of the measured pipeline.** Nothing here is called by
 ``batch.py``, nothing is registered in ``analysis.METRIC_REGISTRY``, and no
-column it could produce appears in any CSV. It exists so the Sarcomere tab can
-show what the method does on real data, and so the diagnostics in
-``docs/AUDIT.md`` §19 can be reproduced. Read §19-§20 before trusting any number
-this module returns — three of its results bear directly on how it may be used:
+column it could produce appears in any CSV. The Sarcomere tab displays it.
+
+Stage 1 (`stage1`, `zline_mask`, `zline_objects`) turns an actinin image into
+z-disk objects; stage 2 (`trace`) links them into myofibrils; `patch_maps`,
+`dominant_period` and `fibril_direction` measure period and direction from the
+patch spectrum. Four properties govern any use of it:
 
 * **The sarcomere length to quote is the spectral one** (`patch_maps`,
   `dominant_period`), which has no tuning parameter. The chain-derived length
-  from `trace` tracks the midpoint of the distance gate it was given (§19.5),
-  so it is close to circular and must not be reported as a measurement of
-  length. The chain identifies myofibrils; it does not measure them. The
-  reciprocal test loosens that dependence -- the slope against the gate
-  midpoint falls from 0.59 to 0.38 -- but does not remove it.
-* **The z-lines here are round.** 85% of the objects are shorter than Cao's
-  4-px skeleton threshold, so they carry no usable orientation and the three
-  tracing rules that need one cannot fire. `trace` gets the constraint back
-  two other ways, and both are departures from the paper: `fibril_direction`
-  where the spectrum can name a direction, and a **reciprocal support** test
-  everywhere else -- a link is kept only if both of its ends show a fibril
-  axis running through them. `use_direction=False` and `reciprocal=False`
-  turn them off.
-* **What filters is context, not shape.** The reciprocal test takes collagen
-  links from 31 to 3 while actinin keeps two thirds of its own (§20.9). Area
-  and length gates do nothing for that ratio and cost a fifth of the links,
-  which is why `zline_objects` has them and defaults them off. The price of
-  the reciprocal test is a floor: **the smallest myofibril it can seed is four
-  collinear z-disks.**
-* **The threshold must be absolute, not a percentile** (§19.9). A percentile
-  passes a fixed *fraction* of pixels whatever the input, which made collagen
-  produce as many "z-lines" as actinin. `DEFAULT_THRESHOLD` is the value
-  calibrated on CM actinin.
-* **Specificity is incomplete.** Collagen is cleanly rejected; the clover
-  (donor) channel is not, being punctate at the same spatial scale. What this
-  detects is periodic fibrillar structure in the channel it is given.
+  from `trace` follows the midpoint of the distance gate it is given, so it is
+  not a measurement of length. The chain identifies myofibrils; it does not
+  measure them.
+* **Most z-disks here are round** by Cao's skeleton test, so they carry no
+  orientation and the three tracing rules that need one cannot fire. `trace`
+  gets the constraint back two other ways, both departures from the paper:
+  `fibril_direction` where the spectrum names a direction, and a **reciprocal
+  support** test everywhere else -- a link is kept only if both of its ends
+  show a fibril axis running through them. `use_direction=False` and
+  `reciprocal=False` turn them off.
+* **What filters is context, not shape.** The reciprocal test rejects the
+  collagen negative control while keeping most actinin links; area and length
+  gates do not move that control, which is why `zline_objects` has them and
+  defaults them off. The price of the reciprocal test is a floor: **the
+  smallest myofibril it can seed is four collinear z-disks.**
+* **The threshold is absolute, not a percentile.** A percentile passes a fixed
+  *fraction* of pixels whatever the input, so collagen would produce as many
+  "z-lines" as actinin. `DEFAULT_THRESHOLD` is calibrated on CM actinin.
+
+What this detects is periodic fibrillar structure in the channel it is given.
+The clover (vinculin donor) channel is not rejected; costameres flank the
+Z-lines, so that is not necessarily a specificity failure. Collagen is the
+clean negative control.
 
 The method follows Cao et al., *Microscopy and Microanalysis* **29**, 254
 (2023). Every size constant is in microns and is scaled by ``px_um`` at use.
@@ -59,15 +58,14 @@ __all__ = [
     'dominant_period', 'patch_maps', 'fibril_direction', 'structure_tensor',
 ]
 
-#: Measured sarcomere length for the CM dataset (AUDIT §19.2): 1.84 um, from
-#: 859 patches over 41 images, consistent across all four mice. Neither Cao's
-#: 1.6 um (immature hPSC-CM) nor the adult-mouse 2.2 um is right for this data.
+#: Sarcomere length measured spectrally on the CM dataset, consistent across
+#: mice. Neither Cao's immature hPSC-CM value nor the adult-mouse value fits.
 DEFAULT_SL_UM = 1.84
 
 #: Absolute threshold on the contrast-stretched bandpass output, calibrated on
-#: CM actinin (AUDIT §19.9). The bandpass stretches to 0..1, so this is
-#: scale-free and comparable across channels -- which is what makes the
-#: negative controls mean anything.
+#: CM actinin. The bandpass stretches to 0..1, so this is scale-free and
+#: comparable across channels, which is what makes a negative control mean
+#: anything.
 DEFAULT_THRESHOLD = 0.113
 
 #: Ridge-filter scales, in microns, set by the z-disk **thickness** (~3.5 px,
@@ -75,40 +73,32 @@ DEFAULT_THRESHOLD = 0.113
 #: thick the structure is. These are 1.0, 1.5 and 2.0 px at the CM pixel size.
 RIDGE_SIGMAS_UM = (0.18, 0.27, 0.36)
 
-#: A **declared operating point for `ridge_response`, not an optimum.** It is
-#: the value that passes the same fraction of in-mask pixels (6.7%) that the
-#: annulus passes at `DEFAULT_THRESHOLD`, measured on CM actinin over planes
-#: 0/2/5. That is a *matching* rule, not a calibration: it says only "compare
-#: the two filters at equal output", which is the one comparison that is not
-#: confounded -- moving the annulus threshold alone drives the round fraction
-#: from 0.66 to 0.98, straight through the range a ridge filter is supposed to
-#: deliver, so comparing the two at their own thresholds measures the
-#: thresholds and not the filters.
+#: A **declared operating point for `ridge_response`, not an optimum and not
+#: calibrated against the negative controls.** It passes the same fraction of
+#: in-cell pixels on CM actinin that the annulus passes at `DEFAULT_THRESHOLD`,
+#: so the two filters are compared at equal output. Comparing them at their own
+#: thresholds measures the thresholds, not the filters.
 RIDGE_DEFAULT_THRESHOLD = 0.0897
 
-#: A 1/f null (80 synthetic draws) puts patch prominence at median 2.0, p95
-#: 3.5, max 4.2. 5.0 is the reporting threshold used throughout §19.
+#: Radial patch prominence under a synthetic 1/f null: its p95, and the
+#: reporting threshold above it.
 PROM_NULL_P95 = 3.5
 PROM_MIN = 5.0
 
 #: `fibril_direction` keeps the argmax over the band in 2-D instead of
-#: averaging it radially, and the maximum of a few hundred noisy ratios is much
-#: larger than their mean -- so it needs its own null, not `PROM_MIN`. 300
-#: synthetic draws at the measured background slope (P ~ k^-2.6) put it at
-#: median 11.2, p95 18.6, max 24.0, against median 1.5 / p95 2.3 / max 3.2 for
-#: the radial statistic on the same draws. 26.0 sits above the null's maximum
-#: and passes 14% of in-cell patches, in line with the 16% the radial estimator
-#: passes (AUDIT §20.8). `PROM_MIN` was used here at first and, being far below
-#: this null, passed 99.5% of patches -- i.e. gated nothing.
+#: averaging it radially, and the maximum of many noisy ratios is much larger
+#: than their mean, so it has its own null: `DIR_PROM_NULL_MAX` is that null's
+#: maximum at the measured background slope, and `DIR_PROM_MIN` sits above it.
+#: `PROM_MIN` sits below this null's median and would gate nothing -- a
+#: threshold belongs to a statistic, not to a module.
 DIR_PROM_NULL_MAX = 24.0
 DIR_PROM_MIN = 26.0
 
-#: `fibril_direction`'s tie-break (AUDIT §21.8). A rival peak must sit at
-#: least `TIE_FAR_DEG` from the argmax to count as a different structure
-#: rather than the same lobe, and the argmax keeps the patch unless the rival
-#: is within a factor `TIE_RATIO` of it. 45 deg and 1.5 are chosen so the
-#: tie-break can only act where the spectrum was close to a coin flip: 18% of
-#: contested patches on the CM image measured, none of the clear ones.
+#: `fibril_direction`'s tie-break. A rival peak must sit at least
+#: `TIE_FAR_DEG` from the argmax to count as a different structure rather than
+#: the same lobe, and the argmax keeps the patch unless the rival is within a
+#: factor `TIE_RATIO` of it, so the tie-break acts only where the spectrum is
+#: close to a coin flip.
 TIE_FAR_DEG = 45.0
 TIE_RATIO = 1.5
 
@@ -139,11 +129,11 @@ SPLIT_GAP_UM = 0.55
 ENDPOINT_UM = 2.5
 ENDPOINT_BEND = 120.0
 
-#: Gap bridging. A missed z-disk cuts a myofibril in two, and 36% of chain ends
-#: have a straight-ahead z-disk sitting beyond the gate (AUDIT §20.11). A bridge
-#: spans up to `BRIDGE_K` local spacings, but only where the gap is within
-#: `BRIDGE_FRAC` of a whole multiple of the chain's *own* median link length --
-#: it has to look like whole missing z-disks, not merely like something nearby.
+#: Gap bridging. A missed z-disk cuts a myofibril in two, often with a
+#: straight-ahead z-disk just beyond the gate. A bridge spans up to `BRIDGE_K`
+#: local spacings, but only where the gap is within `BRIDGE_FRAC` of a whole
+#: multiple of the chain's *own* median link length -- it has to look like
+#: whole missing z-disks, not merely like something nearby.
 #: `BRIDGE_BEND` is the straightness required, tighter than the endpoint pass.
 BRIDGE_K = 3
 BRIDGE_FRAC = 0.25
@@ -162,7 +152,7 @@ def _stretch(img, lo_pct=0.3, hi_pct=99.7):
     Shared so that `bandpass` and `ridge_response` put their thresholds in the
     same units -- both operate on a 0..1 image, which is what makes an
     absolute threshold comparable between channels and hence what makes the
-    negative controls mean anything (AUDIT §19.9).
+    negative controls mean anything.
     """
     a = np.asarray(img, dtype=float)
     lo, hi = np.percentile(a, [lo_pct, hi_pct])
@@ -176,9 +166,9 @@ def ridge_response(img, px_um, sigmas_um=RIDGE_SIGMAS_UM, alpha=1.0 / 3.0):
     frequency in *every* direction. The low frequencies that run *along* a
     z-line -- the ones that encode "this is long" -- sit inside its inner
     radius and are discarded, and along a bright band the ring imposes a
-    sarcomere-spaced ripple where the structure was continuous. That is why
-    85% of the objects come out round (§20.1) and why a chain running along a
-    z-line looks like one crossing sarcomeres (§20.12).
+    sarcomere-spaced ripple where the structure is continuous. That is why
+    most objects come out round, and why a chain running along a z-line
+    looks like one crossing sarcomeres.
 
     A ridge filter has the opposite selectivity. At each pixel the Hessian --
     the matrix of second derivatives at scale ``sigma`` -- has eigenvalues
@@ -193,7 +183,7 @@ def ridge_response(img, px_um, sigmas_um=RIDGE_SIGMAS_UM, alpha=1.0 / 3.0):
     function divides each scale's response by its own maximum, so the
     brightest ridge in any image always comes out at 1.0. A threshold on it
     would be a *relative* threshold wearing an absolute threshold's clothes,
-    which is the §19.9 failure exactly: collagen would be renormalised up to
+    which is the percentile failure again: collagen would be renormalised up to
     full scale just as actinin is, and the negative control would stop
     meaning anything. The eigenvalue combination below is Meijering's, on the
     shared 0..1 stretch and with no per-image normalisation, so the numbers
@@ -234,7 +224,7 @@ def ridge_response(img, px_um, sigmas_um=RIDGE_SIGMAS_UM, alpha=1.0 / 3.0):
         # come out in this module's `atan2(dy, dx) mod 180` convention -- the
         # one `zline_objects` and `trace` use. Mixing the row-axis convention
         # `regionprops` uses with this one is what silently inverted the
-        # perpendicularity rule once already (§20.2), so the sign here is
+        # perpendicularity rule, so the sign here is
         # **verified against a diagonal synthetic bar**, not derived and
         # trusted: horizontal and vertical bars are degenerate (Hrc = 0) and
         # agree under either sign, so only the diagonal case pins it down.
@@ -251,8 +241,7 @@ def bandpass(img, px_um, sl_lo=1.2, sl_hi=2.6, smooth=3):
     The annulus radius is Cao's ``N / (R * SL)`` with ``N`` the next power of
     two above the image size and ``R`` pixels per micron. The filter is
     isotropic, so it is indifferent to how the myofibrils are oriented -- the
-    property that makes the method survive this data's poor alignment
-    (AUDIT §19.3).
+    property that makes the method survive this data's poor alignment.
 
     Returns
     -------
@@ -267,8 +256,7 @@ def bandpass(img, px_um, sl_lo=1.2, sl_hi=2.6, smooth=3):
     n = 1 << int(np.ceil(np.log2(max(a.shape))))
     # Mirror rather than zero into the power-of-two buffer: a zero pad puts a
     # step edge at the image border, whose spectrum is broadband and lands
-    # inside the annulus. A no-op on the 1024x1024 CM stacks, which are
-    # already a power of two, but not on anything else.
+    # inside the annulus.
     buf = np.pad(a, ((0, n - a.shape[0]), (0, n - a.shape[1])), mode='reflect')
     spec = np.fft.fftshift(np.fft.fft2(buf))
 
@@ -294,8 +282,7 @@ def stage1(img, px_um=0.18, sl_lo=1.2, sl_hi=2.6, kind='annulus',
 
     ``'annulus'``
         Cao's isotropic FFT band, `bandpass`. No per-pixel orientation, so
-        ``angle`` is None. **This is the default and its output is unchanged
-        from before this switch existed.**
+        ``angle`` is None. This is the default.
     ``'ridge'``
         `ridge_response`. Keeps elongation and supplies an orientation, but is
         not band-limited, so it has no periodicity gate of its own.
@@ -326,9 +313,9 @@ def zline_mask(img, mask=None, px_um=0.18, sl_lo=1.2, sl_hi=2.6,
                min_area_um2=0.05, kind='annulus', sigmas_um=RIDGE_SIGMAS_UM):
     """Binary z-line mask from the stage-1 response.
 
-    Pass ``thresh_pct`` instead of ``thresh_abs`` only to reproduce §19.9's
-    first pass -- a percentile threshold cannot tell actinin from collagen,
-    because it passes the same fraction of pixels either way.
+    ``thresh_pct`` exists only for comparison: a percentile threshold cannot
+    tell actinin from collagen, because it passes the same fraction of pixels
+    either way.
 
     ``kind`` selects the stage-1 filter; see `stage1`. **The threshold belongs
     to the filter**, so ``DEFAULT_THRESHOLD`` is meaningless for ``'ridge'``
@@ -376,9 +363,9 @@ def zline_labels(zl, px_um=0.18, intensity=None,
     the nearest one. The surface has to be the **raw** channel, not the
     bandpass: the annulus is band-limited to the sarcomere spacing, so a
     bandpass blob has one peak by construction and splitting on it does almost
-    nothing. On the raw actinin it splits 4-7% of blobs, which is worth about
-    10% more objects and 10% more links (AUDIT §20.9). Pass ``intensity=None``
-    to skip it and get Cao's step 2 unchanged.
+    nothing. On raw actinin it splits a few percent of blobs and adds objects
+    and links in proportion. Pass ``intensity=None`` to skip it and get Cao's
+    step 2 unchanged.
 
     Returns an int label image.
     """
@@ -428,29 +415,26 @@ def zline_objects(zl, px_um=0.18, round_um=0.71, intensity=None,
     4 px, and 3.9 px here -- is labelled ``round`` and carries no orientation
     at all, because a blob that short has none to measure.
 
-    That definition matters more on this data than it did on Cao's. Measuring
-    "round" off the ellipse major axis instead, as this function used to,
-    calls 23-35% of the objects round; Cao's skeleton test calls **85%** of
-    them round (AUDIT §19.4). The CM z-disks are 6-8 px long by 3.5 px thick
+    That definition matters more on this data than it did on Cao's: by the
+    skeleton test most objects here are round, while the ellipse major axis
+    would call only a minority round. The CM z-disks are a few pixels thick
     and the bandpass annulus removes everything coarser than the sarcomere
     spacing, so what survives is very nearly isotropic. The ellipse
     orientation of such a blob is noise, and feeding it to the +/-30 deg
     parallelism rule and the crowded-region perpendicularity rule rejects real
-    connections. Flagging them round is what lets `trace` skip those rules
-    instead of obeying a number that means nothing.
+    connections. Flagging them round lets `trace` skip those rules instead of
+    obeying a number that means nothing.
 
     Angles are in degrees mod 180, measured from the column (x) axis, i.e.
     ``atan2(dy, dx)`` -- the same convention `trace` uses for the direction of
     a connection, so the two are directly comparable.
 
     ``min_area_um2`` / ``max_area_um2`` / ``max_len_um`` are shape gates, and
-    they default to **off**. They were measured (AUDIT §20.9) and they do not
-    earn their place: for the same reason the objects are round, they are also
-    all much the same size, so a gate at 0.20 um^2 costs 13% of the objects and
-    19% of the links and changes the collagen negative control not at all. The
-    filter that does discriminate is `trace`'s reciprocal-support test, which
-    is about context rather than shape. The knobs are here to be swept, not
-    because a value for them is recommended.
+    they default to **off**. Because the objects are round they are also much
+    the same size, so a size gate costs links and does not move the collagen
+    negative control. The filter that does discriminate is `trace`'s
+    reciprocal-support test, which is about context rather than shape. The
+    knobs are here to be swept, not because a value for them is recommended.
     """
     lab = zline_labels(zl, px_um, intensity, split_area_um2, split_gap_um)
     lo = max(min_area_um2 / px_um ** 2, 3)
@@ -487,16 +471,14 @@ def axis_diff(a, b):
     Module-level and public because `myofibril.py` needs exactly this
     comparison and there must be **one** angle convention in the codebase --
     ``atan2(dy, dx)`` mod 180. Mixing it with `regionprops`' row-axis
-    convention silently inverted the perpendicularity rule once already
-    (AUDIT §20.2), and a second copy of the arithmetic is a second chance to
-    do it again.
+    convention silently inverts the perpendicularity rule, and a second copy
+    of the arithmetic is a second chance to do that.
     """
     d = abs(a - b) % 180.0
     return min(d, 180.0 - d)
 
 
-#: The name this was called before it was lifted out of `trace`'s scope.
-#: Kept so nothing that imported the private name breaks.
+#: Private alias used inside this module.
 _axis_diff = axis_diff
 
 
@@ -508,11 +490,9 @@ def chain_step(a, nbr, P, default):
     (n, 2) array of centroids; ``default`` is returned for an object with no
     links at all -- `trace` passes the nominal sarcomere spacing there.
 
-    Lifted out of `trace` unchanged so `myofibril.py` can measure a chain's
-    own spacing the same way. **A chain's own median spacing is the quantity
-    that lets growth predict where the next z-disk should be without reading
-    it off the distance gate**, which is what AUDIT §19.5 measured as
-    circular.
+    Public so `myofibril.py` measures a chain's own spacing the same way.
+    **A chain's own median spacing lets growth predict where the next z-disk
+    should be without reading it off the distance gate.**
     """
     ds, seen = [], {a}
     for first in list(nbr[a]):
@@ -549,33 +529,26 @@ def trace(objs, px_um=0.18, d_lo_um=1.2, d_hi_um=2.6, max_ang_diff=30.0,
     partners survive, the crowded branch takes the most perpendicular (19) and
     the uncrowded branch the straightest (17). A final pass joins chain
     endpoints within ``endpoint_um`` when both resulting angles clear
-    ``endpoint_bend`` and sum to less than 360 (Cao's Fig. 4f); it was missing
-    from this implementation entirely.
+    ``endpoint_bend`` and sum to less than 360 (Cao's Fig. 4f).
 
-    **``dir_map`` is this implementation's one departure from the paper, and
-    it is what makes the tracing work here.** Cao's rules 3, 5 and 13 all lean
-    on knowing which way a z-line points, and on this data 85% of the objects
-    are round (see `zline_objects`), so those rules almost never fire and the
-    tracer ends up connecting nearest neighbours in whatever direction they
-    happen to lie. Passing the local spectral fibril direction from
+    **``dir_map`` is a departure from the paper, and it is what makes the
+    tracing work here.** Cao's rules 3, 5 and 13 all lean on knowing which way
+    a z-line points; most objects here are round (see `zline_objects`), so
+    those rules rarely fire and the tracer would connect nearest neighbours in
+    whatever direction they lie. The local spectral fibril direction from
     `fibril_direction` restores the constraint from a measurement the data
     does support: a link must run within ``dir_tol`` of it, and among the
-    survivors the closest to it wins. Over 8 CM images, regressing the median
-    chain length on the midpoint of the distance gate gives a slope of 0.59
-    without the direction map and 0.38 with it, against a spectral length of
-    1.843 um on the same images that does not move at all.
-
-    That is an improvement, not an escape: 0.38 is still not zero, so §19.5
-    stands and the chain length is still **not** a measurement of sarcomere
-    length. Quote `patch_maps`. The chain identifies myofibrils.
+    survivors the closest to it wins. It reduces, but does not remove, the
+    chain length's dependence on the distance gate, so the chain length is
+    still **not** a measurement of sarcomere length. Quote `patch_maps`.
 
     **The reciprocal-support test** (``reciprocal``) is the second departure,
     and it is the one that filters. Cao asks a one-sided question -- does this
     z-line point at that one -- and on round objects it cannot be asked at all.
-    Asking it from both ends instead, and answering it from the neighbourhood
-    when the object itself cannot: a link i-j is kept only if there is evidence
-    of a fibril axis through i towards j *and* through j towards i. The
-    evidence at an end is any one of
+    Here it is asked from both ends, and answered from the neighbourhood when
+    the object itself cannot: a link i-j is kept only if there is evidence of a
+    fibril axis through i towards j *and* through j towards i. The evidence at
+    an end is any one of
 
     * the object's own orientation, when it has one -- the link must cross the
       z-line rather than run along it (Cao's assumption 5, which their
@@ -585,65 +558,35 @@ def trace(objs, px_um=0.18, d_lo_um=1.2, d_hi_um=2.6, max_ang_diff=30.0,
       ``recip_tol``. A seed link therefore needs a run of four collinear disks,
       and the chain grows out from there.
 
-    Relaxing this so that a chain-anchored end excuses its partner from the
-    test was tried and rejected: it lengthened nothing and made the links
-    measurably worse (§20.11).
+    Both ends are tested: letting a chain-anchored end excuse its partner
+    lengthens nothing and makes the links worse. An isolated pair of blobs
+    that happen to sit a sarcomere apart is not a myofibril and is dropped,
+    while a genuine run survives whole. This is what rejects the collagen
+    negative control.
 
-    So an isolated pair of blobs that happen to sit a sarcomere apart is not a
-    myofibril and is dropped, while a genuine run survives whole. Measured over
-    8 CM images: links 4713 -> 3178, chains 2461 -> 950, **median chain length
-    2 -> 4 z-lines**. On the collagen negative control it takes links from 31
-    to 3, a five-fold gain in specificity over the actinin channel, which no
-    shape-based gate came close to (AUDIT §20.9).
+    **``dir_yields`` keeps a crossing from cutting a myofibril in two.**
+    ``dir_map`` is single-valued per patch, so where two myofibrils cross, the
+    patch spectrum names whichever one dominates and the other one's links
+    would be refused as ``'direction'``. With ``dir_yields`` the map vetoes a
+    link only at an end whose chain it describes: if the existing arm at either
+    end departs from that local fibril angle by more than ``dir_tol``, the map
+    is following a different structure through that patch and is overruled.
+    Where ``dir_map`` *does* describe the chain, a departing link is still
+    refused. The same rule also lets a chain running the wrong way disarm the
+    one check that would stop it, which is why `myofibril` seeds with it off.
 
-    **``dir_yields`` is what keeps a crossing from cutting a myofibril in two.**
-    ``dir_map`` is single-valued at 64-px patch resolution, so where two
-    myofibrils cross, the patch spectrum names whichever one dominates and the
-    other one's links are refused as ``'direction'`` -- the chain simply ends
-    at the crossing. Measured over 8 CM images, that was **9% of all chain
-    ends**: a link that continued its chain straight (bend > 135 deg) and was
-    still vetoed, and in 59% of those the *chain's own axis* already departed
-    from the same ``dir_map`` value by more than ``dir_tol``, a third of them
-    by more than 60 deg. The map was not describing that fibril at all.
-
-    So the map only gets to veto a link at an end whose chain it actually
-    describes: if the existing arm at either end departs from that same local
-    fibril angle by more than ``dir_tol``, the map is following a different
-    structure through that patch and is overruled. This is the evidence
-    `support` already trusts -- a chain continuing straight through an object
-    -- given the same standing against the spectrum that it has against a
-    round object's missing orientation. Where ``dir_map`` *does* describe the
-    chain, a departing link is still refused, so the constraint is not
-    loosened where it means anything.
-
-    Over those 8 images: links 2276 -> 2382, chains 601 -> **584** (they merge
-    rather than multiply), median chain length 4 -> **5**, p90 8 -> 9, and the
-    z-disks sitting in chains of 8 or longer 0.123 -> **0.155**. The endpoints
-    killed by ``'direction'`` on a straight continuation fall 9.0% -> 4.7%.
-    It costs nothing that matters: the collagen negative control stays at 2
-    links either way, and the §19.5 gate slope is 0.55 -> 0.54. Set
-    ``dir_yields=False`` for the previous behaviour.
-
-    **``dir_cover`` reads that map over the window it measured.**
+    **``dir_cover`` reads the map over the window it measured.**
     `fibril_direction` strides by half a patch, so a point lies inside up to
-    four 64-px windows; the lookup used to consult the single nearest patch
-    *centre*, a median 2.31 um from a link -- further than a sarcomere -- and
-    not necessarily a patch covering it at all. 16.1% of all ``'direction'``
-    refusals had a covering patch that agreed within the existing ``dir_tol``.
-    It is **rescue-only**: where the nearest centre is NaN the map still says
-    nothing and Cao's rules apply unchanged. Letting covering patches also
-    extend the map's reach was tried and rejected -- 144 links and 52 chains
-    for nothing any control could see (AUDIT §20.15).
+    four windows, and the nearest patch *centre* can be further from a link
+    than a sarcomere. With ``dir_cover`` any covering patch that agrees within
+    ``dir_tol`` rescues a link. It is **rescue-only**: where the nearest centre
+    is NaN the map still says nothing and Cao's rules apply unchanged.
 
-    **Do not reach for ``dir_tol`` instead.** Widening it was measured against
-    clover, the control §19.9 says is *not* cleanly rejected: 30 deg -> 60 deg
-    moves clover 205 -> 208 links and the actinin/clover ratio not at all, so
-    it lets nothing measurable in -- but it buys only 3% more links. The
-    direction gate is neither what discriminates here (the reciprocal test is)
-    nor what limits chain length. Nor should it be scaled by confidence: the
-    patches that veto are *more* coherent than those that pass (0.78 against
-    0.55) and equally prominent, so trust-weighting would loosen the gate
-    exactly where it is most trustworthy.
+    **``dir_tol`` is not the knob to widen.** The direction gate is neither
+    what discriminates here (the reciprocal test is) nor what limits chain
+    length, and widening it buys few links. Nor should it be scaled by patch
+    confidence: the patches that veto are the more coherent ones, so
+    trust-weighting would loosen the gate exactly where it is most trustworthy.
 
     Parameters
     ----------
@@ -651,43 +594,40 @@ def trace(objs, px_um=0.18, d_lo_um=1.2, d_hi_um=2.6, max_ang_diff=30.0,
         ``ang`` from `fibril_direction`, NaN where no period clears the 1/f
         null. Sampled at ``dir_stride`` with the patch centre at ``dir_off``.
         Where it is NaN the paper's own rules are used unchanged.
+    dir_lock : ndarray of bool or None
+        Patches of ``dir_map`` overwritten by a hand-drawn hint
+        (`dir_hints.merge`). A locked patch is consulted first and alone, is
+        heard from any patch covering the point and not only the centred one,
+        and ``dir_yields`` does not fire against it. ``None`` changes nothing.
     record : dict or None
-        Left ``None`` -- the default -- this function behaves exactly as it did
-        before the parameter existed. Pass a dict and every candidate pair that
-        is *refused* lands in it as ``{(i, j): rule}`` with ``i < j``, the rule
-        being one of ``'degree'``, ``'cycle'``, ``'orientation'``, ``'bend'``,
-        ``'direction'``, ``'reciprocal'``, ``'perpendicular'`` or
-        ``'contended'`` -- the last meaning the pair cleared every rule and
-        still lost to a better partner, which §20.11 measured at 28% of chain
-        ends and which would otherwise be invisible.
+        ``None`` by default, which records nothing. Pass
+        a dict and every candidate pair that is *refused* lands in it as
+        ``{(i, j): rule}`` with ``i < j``, the rule being one of ``'degree'``,
+        ``'cycle'``, ``'orientation'``, ``'bend'``, ``'direction'``,
+        ``'reciprocal'``, ``'perpendicular'`` or ``'contended'`` -- the last
+        meaning the pair cleared every rule and still lost to a better
+        partner, a common way for a chain to end that would otherwise be
+        invisible.
 
         The entry is **overwritten on every sweep and deleted if the pair is
         later linked**, so what survives is the reason each pair failed *in the
-        end* -- which is the question worth asking, and keeps the dict bounded
-        by the number of distinct candidate pairs (2531 on a representative CM
-        image, against 1696 objects). Recording is a dict write per refusal and
-        does not measurably change the runtime.
+        end*, and the dict is bounded by the number of distinct candidate
+        pairs.
 
-        Note that ``'distance'`` is **not** among the rules. A pair outside the
-        gate never becomes a candidate at all, so it is not refused by a rule;
-        §20.11 measured that population separately and found it to be the
-        largest one, which is what gap bridging addresses.
+        ``'distance'`` is **not** among the rules. A pair outside the gate never
+        becomes a candidate at all, so it is not refused by a rule; that
+        population is what gap bridging addresses.
 
     **Gap bridging** closes the commonest break. A single missed z-disk cuts a
-    myofibril in two, and 36% of chain ends have a straight-ahead z-disk just
-    beyond the distance gate (§20.11). Cao's endpoint pass cannot reach it --
-    at these defaults its 2.5 um is *inside* the 2.6 um gate. So a second
-    joining pass spans up to ``bridge_k`` local spacings, but only where the
-    gap is within ``bridge_frac`` of a whole multiple of **the chain's own
-    median link length**: it has to look like whole missing z-disks rather than
-    merely like something in the neighbourhood. A bridged link is part of the
-    chain's topology and is **excluded from the returned sarcomeres**, because
-    it spans a gap of unknown content and is not a measured sarcomere.
-
-    It is worth about a quarter more of the traced z-disks sitting in chains of
-    8 or longer (0.19 -> 0.25), at no cost to the collagen negative control, to
-    the gate-slope, or to how well the links follow the spectral fibril
-    direction.
+    myofibril in two, often with a straight-ahead z-disk just beyond the
+    distance gate. Cao's endpoint pass cannot reach it -- at these defaults
+    its 2.5 um is *inside* the 2.6 um gate. So a second joining pass spans up
+    to ``bridge_k`` local spacings, but only where the gap is within
+    ``bridge_frac`` of a whole multiple of **the chain's own median link
+    length**: it has to look like whole missing z-disks rather than merely
+    like something in the neighbourhood. A bridged link is part of the chain's
+    topology and is **excluded from the returned sarcomeres**, because it
+    spans a gap of unknown content and is not a measured sarcomere.
 
     Returns
     -------
@@ -732,9 +672,8 @@ def trace(objs, px_um=0.18, d_lo_um=1.2, d_hi_um=2.6, max_ang_diff=30.0,
     def locked_dirs(y, x):
         """Every hand-drawn angle governing this point (`dir_lock`).
 
-        Covering patches count, not just the centred one -- that is the
-        §20.15 departure, and it is what lets a stroke reach the ground the
-        spectrum had no opinion about.
+        Covering patches count, not just the centred one, which is what lets
+        a stroke reach ground the spectrum has no opinion about.
         """
         if dir_lock is None:
             return []
@@ -756,10 +695,8 @@ def trace(objs, px_um=0.18, d_lo_um=1.2, d_hi_um=2.6, max_ang_diff=30.0,
         `fibril_direction` measures one angle per patch, and that angle
         describes the whole ``patch_px`` window, not its centre pixel. At the
         default stride the windows overlap by half, so a point lies inside up
-        to four of them. Consulting only the nearest centre -- which is a
-        median 2.3 um away from a link, further than a sarcomere -- discards
-        the other three and was refusing 16% of the links it refused on the
-        word of a patch that does not cover them (AUDIT §20.15).
+        to four of them, and the nearest centre can lie further from a link
+        than a sarcomere.
         """
         if dir_map is None:
             return []
@@ -802,10 +739,8 @@ def trace(objs, px_um=0.18, d_lo_um=1.2, d_hi_um=2.6, max_ang_diff=30.0,
         near_a = local_dir(y, x)
         if not np.isfinite(near_a):
             # No patch is centred here, so the map says nothing and Cao's own
-            # rules apply -- exactly as before. Covering patches are allowed to
-            # *overrule* a veto, never to extend the map's reach into ground it
-            # had no opinion about: extending it costs 144 links and 52 chains
-            # for nothing the negative control can see (AUDIT §20.15). A
+            # rules apply. Covering patches may *overrule* a veto, never extend
+            # the map's reach into ground it has no opinion about; a
             # hand-drawn hint is the one exception, handled above.
             return np.nan, np.nan, False
         angs = local_dirs(y, x) if dir_cover else []
@@ -965,8 +900,8 @@ def trace(objs, px_um=0.18, d_lo_um=1.2, d_hi_um=2.6, max_ang_diff=30.0,
                 link(i, best[1])
                 changed = True
             # A candidate that cleared every rule and still lost is refused by
-            # contention, not by a rule -- §20.11 found that population to be
-            # 28% of chain ends, so it must not be silently absent.
+            # contention, not by a rule -- a common way for a chain to end, so
+            # it must not be silently absent.
             for j in passed:
                 if best is None or j != best[1]:
                     rej(i, j, 'contended')
@@ -1046,7 +981,7 @@ def detect(img, mask=None, px_um=0.18, sl_lo=1.2, sl_hi=2.6,
     to `trace`; ``split`` gives `zline_labels` the raw channel so it can
     separate merged z-disks. Both are on by default; see those functions for
     why. Setting both False, with ``reciprocal=False``, gets the paper's
-    method unaided, which is what §19's diagnostics ran.
+    method unaided.
 
     ``traced`` in the result marks which objects a myofibril actually claimed
     -- the ones the reciprocal test found context for. The rest are the
@@ -1090,7 +1025,7 @@ def dominant_period(patch, px_um, pad=4, lo_um=1.0, hi_um=3.0,
     ``log P = a log k + b`` outside the sarcomere band and taking the largest
     ``P / P_fit`` inside it removes that, and the radial average discards
     orientation -- so this needs no alignment, no ROI rotation and no
-    orientation correction (AUDIT §19.3).
+    orientation correction.
 
     Returns ``(lambda_um, prominence)``; prominence of 1.0 means no excess at
     all, and `PROM_MIN` is the threshold calibrated against a 1/f null.
@@ -1172,33 +1107,21 @@ def fibril_direction(img, px_um, patch=PATCH_PX, stride=STRIDE_PX,
     `zline_objects` and `trace`.
 
     **The bare argmax cannot tell a striation from a competing in-band
-    periodicity** (AUDIT §21.8). Where three or four myofibrils run in
-    parallel, the *lateral* spacing between them also lands in the 1.4-2.4 um
-    band, so the patch spectrum carries two peaks tens of degrees apart -- the
-    striation along the fibrils and the packing across them -- and this
-    function used to return whichever was larger with no indication that the
-    question had even been close. Measured on a CM image: of 115 in-cell
-    patches carrying two in-band peaks at least 45 deg apart, **18% had the
-    two within 15% of each other**, so a few percent of prominence was
-    deciding a 45-90 deg question. That is what draws a chain across a bundle
-    of parallel myofibrils instead of along one, and worse, it makes `trace`'s
-    ``direction`` rule *endorse* that chain.
+    periodicity.** Where several myofibrils run in parallel, the *lateral*
+    spacing between them also lands in the band, so the patch spectrum carries
+    two peaks tens of degrees apart -- the striation along the fibrils and the
+    packing across them -- and the argmax may name the packing. That draws a
+    chain across a bundle instead of along one, and makes `trace`'s
+    ``direction`` rule *endorse* it.
 
     Passing ``resp_ang`` and ``resp`` from `ridge_response` breaks the tie
     with an **independent** estimator. The z-disks are elongated across the
     fibril, so the fibril axis is the local ridge angle plus 90 deg; a Hessian
     eigenvector per pixel is a different measurement from a patch spectrum, so
-    using one to choose between two peaks of the other is not circular. On
-    those 115 patches it sits a median **14.6 deg** from the argmax and
-    **56.8 deg** from the far peak -- it agrees with the spectrum 77% of the
-    time and overrules it in the 23% where the spectrum was contested. Note
-    that this is a far stronger use of ``resp_ang`` than scoring a whole chain
-    by it, which §21.5 measured at AUC 0.669 and rejected: choosing between
-    two stated hypotheses 45 deg apart is a much easier question than
-    classifying a chain outright.
-
-    Left at ``None`` -- the default -- **this function is unchanged**, so
-    nothing §19 or §20 measured moves.
+    using one to choose between two peaks of the other is not circular. It
+    only chooses between two stated hypotheses, which is a far easier question
+    than scoring a whole chain by ``resp_ang`` (which does not discriminate).
+    Left at ``None`` -- the default -- the bare argmax is returned.
 
     Parameters
     ----------
@@ -1300,7 +1223,7 @@ def _break_tie(ratio, th_band, m, resp_ang, resp, r0, c0, patch,
 
     Returns the index to use. The argmax is kept unless a rival at least
     ``far_deg`` away is within ``tie_ratio`` of it *and* the ridge angle
-    prefers the rival -- so this can only act where the spectrum was already
+    prefers the rival -- so this can only act where the spectrum is already
     close to a coin flip, and never overrules a clear winner.
     """
     top = float(ratio[m])
@@ -1325,9 +1248,8 @@ def _break_tie(ratio, th_band, m, resp_ang, resp, r0, c0, patch,
 def structure_tensor(img, sigma_grad=1.0, sigma_int=6.0):
     """Local coherence and orientation of the intensity field.
 
-    Provided because §19.3 used it, and with its result: **coherence does not
-    predict where a sarcomere period is detectable** -- detection peaks in the
-    0.20-0.25 bin and falls above 0.30. Do not gate the period estimate on it.
+    **Coherence does not predict where a sarcomere period is detectable**, so
+    do not gate the period estimate on it.
     """
     from scipy.ndimage import gaussian_filter
     a = np.asarray(img, dtype=float)

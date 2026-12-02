@@ -1,9 +1,10 @@
-"""LUT inversion: the force ceiling, the NaN floor, and the F3 discontinuity.
+"""LUT inversion: the force ceiling, the NaN floor, and continuity at E=0.
 
-Findings guarded here — see docs/AUDIT.md:
-  F2  no force ceiling; the LUT's low-efficiency asymptote read as data
-  F3  E=0 gave 0 pN while E=1e-6 gave 64 pN — physically identical pixels at
-      opposite ends of the scale
+Contracts guarded here:
+  * below the force ceiling's efficiency floor a pixel is NaN, so the LUT's
+    low-efficiency asymptote is never read as data
+  * E=0 and E=1e-6 give the same answer — physically identical pixels never at
+    opposite ends of the scale
 """
 import numpy as np
 import pytest
@@ -53,7 +54,7 @@ def test_ceiling_caps_reported_force(lut):
 
 
 def test_below_floor_is_nan_not_zero(lut):
-    """F2. Sub-floor efficiencies are unmeasurable, not 'zero force'."""
+    """Sub-floor efficiencies are unmeasurable, not 'zero force'."""
     lut_eff, lut_force = lut
     floor = eff_floor_from_force_ceiling(DEFAULT_CEILING_PN, lut_eff, lut_force)
     force = eff_to_force(np.array([0.0, 0.05, 0.14, floor]),
@@ -62,7 +63,7 @@ def test_below_floor_is_nan_not_zero(lut):
 
 
 def test_no_discontinuity_at_zero(lut):
-    """F3. E=0 and E=1e-6 are physically the same pixel and must agree."""
+    """E=0 and E=1e-6 are physically the same pixel and must agree."""
     lut_eff, lut_force = lut
     floor = eff_floor_from_force_ceiling(DEFAULT_CEILING_PN, lut_eff, lut_force)
     a, b = eff_to_force(np.array([0.0, 1e-6]), lut_eff, lut_force, eff_floor=floor)
@@ -93,7 +94,7 @@ def test_known_efficiencies_round_trip(lut):
     assert 0.0986 <= force.min() <= DEFAULT_CEILING_PN
 
 
-# -- P6: channel collisions ------------------------------------------------
+# -- channel collisions ------------------------------------------------
 
 def test_shipped_channel_maps_do_not_collide(capsys):
     """Neither shipped layout trips the guard."""
@@ -110,7 +111,7 @@ def test_ecm_equals_clover_warns():
 
 
 def test_ecm_equals_fret_does_not_warn():
-    """The CF ECM-proxy setup is deliberate (O1), not a channel-map mistake."""
+    """The CF ECM-proxy setup is deliberate, not a channel-map mistake."""
     assert warn_channel_collisions(
         {'ecm': 4, 'fret': 4, 'clover': 0, 'actinin': 2}) == []
 

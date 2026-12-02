@@ -152,7 +152,7 @@ def test_a_link_along_a_z_line_is_rejected_in_a_crowded_region():
 
 
 def test_endpoint_pass_joins_two_collinear_chains():
-    """Cao's Fig. 4f -- absent from this implementation until now.
+    """Cao's Fig. 4f endpoint-joining pass.
 
     The pass has to reach further than the distance gate to do anything the
     rules could not, so the gate is narrowed here. At the module defaults
@@ -217,7 +217,7 @@ def test_fibril_direction_is_nan_where_nothing_is_periodic():
 
 
 def test_the_directional_prominence_gate_sits_above_its_own_null():
-    """It is not `PROM_MIN`, and using that gated nothing (AUDIT §20.8)."""
+    """It is not `PROM_MIN`, and using that gated nothing."""
     assert sarc.DIR_PROM_MIN > sarc.DIR_PROM_NULL_MAX > sarc.PROM_MIN
 
 
@@ -335,8 +335,7 @@ def test_detect_only_records_when_asked():
 # ------------------------------------------------------- stage-1 switch ---
 
 def test_the_annulus_path_is_unchanged_by_the_switch():
-    """`stage1='annulus'` must be the filter it was before the parameter
-    existed -- everything in §19/§20 was measured through it."""
+    """`stage1='annulus'` must be exactly `bandpass`, the calibrated filter."""
     rng = np.random.default_rng(3)
     img = rng.random((128, 128)).astype(np.float32)
     bp, radii = sarc.bandpass(img, PX)
@@ -348,7 +347,7 @@ def test_the_annulus_path_is_unchanged_by_the_switch():
 def test_the_ridge_reports_the_direction_a_bar_runs():
     """Only a diagonal pins the sign down: a horizontal and a vertical bar
     have Hrc = 0 and agree under either convention, which is how a 90-degree
-    convention error hid once already (§20.2)."""
+    convention error hid once already."""
     for want in (0, 30, 45, 60, 90, 135, 150):
         n = 128
         yy, xx = np.mgrid[:n, :n]
@@ -366,8 +365,8 @@ def test_the_ridge_response_is_not_renormalised_per_image():
 
     That function divides each scale by its own maximum, so the strongest
     ridge in *any* image comes out at 1.0 and a threshold on it is a relative
-    threshold wearing an absolute one's clothes -- the §19.9 failure exactly,
-    where collagen would be renormalised up to actinin's scale and the
+    threshold wearing an absolute one's clothes -- the percentile failure
+    again, where collagen would be renormalised up to actinin's scale and the
     negative control would stop meaning anything.
 
     A sharp bar and a blurred one both span 0..1 after the shared contrast
@@ -440,7 +439,7 @@ def test_the_direction_map_is_read_over_the_window_it_measured():
     `fibril_direction` strides by half a patch, so a point sits inside up to
     four windows. Reading only the nearest *centre* consults a patch a median
     2.3 um from the link and refused 16% of its vetoes on the word of a patch
-    that does not cover it at all (AUDIT §20.15).
+    that does not cover it at all.
     """
     objs = _objs([(60, 60), (60 + SL_PX, 60)])      # link along y, 90 deg
     kw = dict(reciprocal=False)
@@ -458,7 +457,7 @@ def test_the_direction_map_is_read_over_the_window_it_measured():
     assert sarc.trace(objs, PX, dir_map=dir_map, **kw)[1] == []
 
 
-# ------------------------------------- the direction tie-break (§21.8) ---
+# ------------------------------------- the direction tie-break ---
 def _striped(shape, angle_deg, period_px, amp=1.0):
     """A sinusoidal striation whose wave vector points along `angle_deg`."""
     yy, xx = np.mgrid[:shape[0], :shape[1]]
@@ -468,7 +467,7 @@ def _striped(shape, angle_deg, period_px, amp=1.0):
 
 
 def test_the_direction_tie_break_is_off_unless_asked():
-    """The audited path must be bit-identical without `resp_ang` (§21.8)."""
+    """Without `resp_ang` the bare argmax is returned, bit for bit."""
     img = _striped((256, 256), 90.0, SL_PX) + 0.9 * _striped((256, 256), 0.0,
                                                              SL_PX)
     a, pa = sarc.fibril_direction(img, PX)
@@ -503,7 +502,7 @@ def test_a_rival_peak_must_be_far_away_to_count_as_one():
 
 
 def test_the_ridge_angle_picks_the_peak_that_runs_across_the_z_disks():
-    """The fibril axis is the z-disk long axis plus 90 deg (§21.8).
+    """The fibril axis is the z-disk long axis plus 90 deg.
 
     Two in-band peaks 70 deg apart and near-tied, so the spectrum alone is a
     coin flip. A ridge angle of 0 deg -- z-disks lying along x -- means the
@@ -529,7 +528,7 @@ def test_the_ridge_axis_averages_axially_not_linearly():
     """179 deg and 1 deg average to 0, not to 90.
 
     These are mod-180 quantities and the naive mean gives the one answer that
-    is certainly wrong -- the same class of mistake as §20.2's convention mix.
+    is certainly wrong -- the same class of mistake as mixing angle conventions.
     """
     ang = np.zeros((8, 8))
     ang[:4] = 179.0

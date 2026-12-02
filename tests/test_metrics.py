@@ -1,10 +1,11 @@
 """Metric registry, physical units, and the alignment-angle gate.
 
-Findings guarded here — see docs/AUDIT.md:
-  P15 alignment_angle ran a principal-axis fit on near-circular adhesions,
-      where the major axis is noise
-  P16 every reported distance and area was in pixels, so the two datasets
-      (0.18 vs 0.2167 um/px) were silently incomparable
+Contracts guarded here:
+  * no orientation is reported for a near-circular adhesion, whose major axis
+    is noise
+  * every reported distance and area has a physical-unit twin, so datasets at
+    different pixel sizes are comparable
+  * skeleton, fibre-width and Sholl metrics stay out of the measured frames
 """
 import numpy as np
 import pytest
@@ -35,7 +36,7 @@ def _image_with_one_cell_and_adhesions(blank, adhesions):
     return img
 
 
-# -- P16: physical units ---------------------------------------------------
+# -- physical units ---------------------------------------------------
 
 def test_add_physical_units_conversions():
     df = pd.DataFrame({'d': [10.0], 'a': [100.0], 'k': [2.0], 'rho': [4.0]})
@@ -63,7 +64,7 @@ def test_every_registry_entry_has_metadata():
 
     They are three hand-maintained dicts keyed by the same strings, so the
     failure mode is a metric that ranks but has no unit, or documentation left
-    behind by a metric that no longer exists.
+    left for a metric that does not exist.
     """
     from napari_pipeline.analysis import METRIC_PLOT_TYPE
     assert set(METRIC_REGISTRY) == set(METRIC_META)
@@ -109,7 +110,7 @@ def test_area_conversion_matches_pixel_size(blank_7ch):
 
 
 def test_two_pixel_sizes_give_different_physical_areas(blank_7ch):
-    """The whole point of P16: 0.18 and 0.2167 um/px are not interchangeable."""
+    """Physical units exist because 0.18 and 0.2167 um/px are not interchangeable."""
     img = _image_with_one_cell_and_adhesions(
         blank_7ch, [(slice(20, 30), slice(20, 23))])
     a = measure_adhesions(img, pixel_size_um=0.18)['area_um2'][0]
@@ -117,10 +118,8 @@ def test_two_pixel_sizes_give_different_physical_areas(blank_7ch):
     assert b / a == pytest.approx((0.2167 / 0.18) ** 2, rel=1e-6)
 
 
-# -- P15: the aspect-ratio gate --------------------------------------------
-# The gate outlived the metric it was written for. It guarded the retired
-# alignment_angle and now guards ecm_angle_deviation, for the same reason: a
-# near-circular region's two principal eigenvalues are nearly equal, so which
+# -- the aspect-ratio gate --------------------------------------------
+# The gate guards ecm_angle_deviation: a near-circular region's two principal eigenvalues are nearly equal, so which
 # eigenvector is "major" is decided by noise and the angle is uniform on
 # [0, 90). Reporting that as a measurement puts noise into the ranked table and
 # inflates the BH correction for every other metric.
@@ -152,7 +151,7 @@ def test_round_adhesions_report_no_angle(blank_7ch):
 
 
 def test_the_gate_can_be_disabled(blank_7ch):
-    """Setting the threshold to 0 recovers the pre-P15 behaviour."""
+    """Setting the threshold to 0 disables the gate."""
     img = _textured_ecm(_image_with_one_cell_and_adhesions(
         blank_7ch, [(slice(28, 34), slice(28, 34))]))
     gated = measure_adhesions(img, pixel_size_um=PIXEL_SIZE)
@@ -170,7 +169,7 @@ def test_elongated_adhesions_keep_their_angle(blank_7ch):
     assert np.isfinite(adh['ecm_angle_deviation'][0])
 
 
-# -- P14: measure_cells no longer filters ----------------------------------
+# -- measure_cells does not filter ------------------------------------
 
 def test_measure_cells_measures_every_label(blank_7ch):
     """Segmentation owns the area threshold; a second one here could only
@@ -195,10 +194,8 @@ def test_channel_map_matches_the_documented_order():
                   'adhesion_labels': 6}
 
 
-# -- O1: ECM-mask dependency is declared, not hidden -----------------------
+# -- ECM-mask dependency is declared, not hidden -----------------------
 
-# Was 21 while the retired metrics were still carried as computed columns;
-# 14 of those went in the 2026-08-27 deletion, all of them mask-derived.
 # Hard-coded rather than derived so that adding a mask-dependent metric has to
 # be a deliberate act — the number is the tripwire, not the assertion.
 ECM_DEPENDENT_COUNT = 7
@@ -208,7 +205,7 @@ ECM_DEPENDENT_COUNT = 7
 #                   Gated by the UI's "Include ECM-mask-derived metrics" box.
 #   'ecm_channel' — derived from the ECM intensity image, so mask quality is
 #                   irrelevant. Still subject to whether that channel is really
-#                   matrix (O1 root cause #1), which is an acquisition question.
+#                   matrix, which is an acquisition question.
 # Only 'ecm_mask' is gated; widening the UI check to both would silently drop
 # the coverage-robust metrics that exist precisely to survive a bad mask.
 ECM_DEPENDS_VALUES = {'ecm_mask', 'ecm_channel'}
@@ -238,11 +235,11 @@ def test_every_ecm_table_metric_declares_a_dependency():
 
 
 def test_coverage_robust_metrics_are_not_mask_gated():
-    """The replacements for the skeleton metrics must survive the mask gate.
+    """The intensity-based ECM metrics must survive the mask gate.
 
-    They were added because the skeleton metrics track ECM coverage at |rho| up
-    to 0.87 (docs/AUDIT.md O1). Flagging them 'ecm_mask' would drop them
-    alongside the very metrics they replace whenever a user unchecks the box.
+    They exist because mask-derived architecture tracks ECM coverage. Flagging
+    them 'ecm_mask' would drop them alongside the mask-derived metrics whenever
+    a user unchecks the box.
     """
     for name in ('ECM Coherence', 'ECM Orientation Dispersion',
                  'ECM Texture Contrast'):
@@ -262,13 +259,12 @@ def test_flag_value_is_the_one_the_ui_checks():
     assert values == ECM_DEPENDS_VALUES
 
 
-# -- O1: the coverage-robust ECM metrics actually are coverage-robust -------
+# -- the coverage-robust ECM metrics actually are coverage-robust -------
 #
-# The skeleton metrics are near-deterministic functions of ECM coverage on the
-# real data (|rho| up to 0.87). The audit sized that by dilating a real mask:
-# an 11-point coverage change destroyed 96% of branches and inflated fibre
-# width 2.6x with the underlying structure unchanged. These tests reproduce
-# that mechanism synthetically and assert the replacements do not inherit it.
+# Skeleton metrics are near-deterministic functions of ECM coverage: dilating
+# a mask, with the underlying structure unchanged, destroys branches and
+# inflates fibre width. These tests reproduce that mechanism synthetically and
+# assert the intensity-based metrics do not inherit it.
 
 from napari_pipeline.analysis import _ecm_texture_metrics
 
@@ -318,7 +314,7 @@ def test_texture_metrics_are_invariant_to_brightness():
 
 
 def test_coverage_change_breaks_skeleton_metrics_but_not_coherence():
-    """The O1 mechanism, reproduced: dilation destroys medial-axis topology.
+    """Dilation destroys medial-axis topology.
 
     Dilating the mask leaves the intensity field — the actual structure —
     untouched, so an architecture metric should barely move. Skeleton width is
@@ -378,12 +374,9 @@ def test_gap_density_counts_holes_not_coverage():
     assert b > a
 
 
-# -- Deletion contract: the skeleton metrics are gone ----------------------
-# Fifteen metrics were removed on 2026-08-27 (AUDIT.md §12). They spent a while
-# as computed-but-unranked columns, which only meant the CSVs carried numbers
-# nobody should read. These tests assert they are actually gone rather than
-# quietly reappearing — the failure mode is someone reintroducing a branch count
-# because "the ECM tab looks empty".
+# -- Exclusion contract: skeleton and Sholl metrics are not computed ---------
+# These columns would carry numbers nobody should read. The failure mode is
+# someone reintroducing a branch count because "the ECM tab looks empty".
 
 DELETED_COLUMNS = {
     'adhesions': ['dist_to_skeleton', 'dist_to_skeleton_um', 'alignment_angle',
@@ -419,15 +412,15 @@ def test_no_registry_entry_points_at_a_deleted_column():
     assert stale == [], stale
 
 
-def test_skan_is_no_longer_imported():
-    """The whole skan dependency went with the skeleton metrics. If it comes
-    back, the dependency has returned without the discussion."""
+def test_skan_is_not_imported():
+    """skan exists to compute skeleton metrics, which this package excludes.
+    If it appears, a skeleton metric has come back without the discussion."""
     import inspect
     import napari_pipeline.analysis as analysis
     assert 'skan' not in inspect.getsource(analysis)
 
 
-# -- The coverage-robust replacements --------------------------------------
+# -- The coverage-robust metrics -------------------------------------------
 
 def test_angle_deviation_is_relative_not_absolute(blank_7ch):
     """Rotating the whole field must not change an adhesion-vs-matrix angle.

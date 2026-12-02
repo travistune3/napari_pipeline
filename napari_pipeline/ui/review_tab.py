@@ -246,8 +246,8 @@ class SegReviewTab(QWidget):
             self._n_images = stack.shape[0]
             self._current_idx = 0
             # Per-slice identity: prefer the manifest written by run_batch
-            # (filename + mouse ID + field), fall back to the older
-            # .filenames.txt sidecar for outputs from before it existed.
+            # (filename + mouse ID + field), fall back to the
+            # .filenames.txt sidecar for outputs that have no manifest.
             self._records = _read_manifest(path, self._n_images)
             self._filenames = [r['filename'] for r in self._records]
             self.nav_slider.setMaximum(max(0, self._n_images - 1))

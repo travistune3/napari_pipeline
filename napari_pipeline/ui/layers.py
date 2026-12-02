@@ -67,21 +67,12 @@ def _ensure_labels_layer(viewer, name, data, color=None, color2=None, **kwargs):
 # --------------------------------------------------------------------------
 # Update-in-place helpers for the overlay tabs
 #
-# Re-running a detection used to remove every layer and add it back, which
-# tears the whole scenegraph down and rebuilds it inside one callback. On
-# Windows that surfaced as
-#
-#     OSError: exception: access violation reading 0x000000000000001C
-#
-# from inside vispy's glDrawArrays. Everything below updates an existing
-# layer instead, and only creates one when it is genuinely absent. Reusing
-# the layer also keeps the visibility, opacity and camera the user set on
-# the previous run.
-#
-# These were private methods on `SarcomereTab` until the Myofibril tab needed
-# the same five. They live here so there is one copy: `set_data` in
-# particular carries a fix for a napari-internals crash that must not be
-# forked (see below).
+# Removing every layer and adding it back tears the scenegraph down and
+# rebuilds it inside one callback, which on Windows is an access violation
+# inside vispy's glDrawArrays. These helpers update an existing layer instead,
+# and only create one when it is genuinely absent; that also keeps the
+# visibility, opacity and camera the user set. Shared by the Sarcomere and
+# Myofibril tabs so `set_data`'s napari-internals workaround is not forked.
 # --------------------------------------------------------------------------
 
 def set_data(lyr, data):

@@ -1,43 +1,43 @@
 # -*- coding: utf-8 -*-
 """Hand-drawn fibril axes that overrule the spectral direction map.
 
-Qt-free on purpose, the same contract `ui/stats.py` keeps in the other
-direction: the Myofibril tab draws the strokes, but a
-``docs/snippets/`` script must be able to replay them without importing
+**Exploratory, like `sarcomere` and `myofibril`.** Not wired into batch.
+
+Qt-free on purpose, the same contract `ui/stats.py` keeps: the Myofibril tab
+draws the strokes, but a script must be able to replay them without importing
 napari. Nothing here knows what a viewer is.
 
 Why this exists
 ---------------
-Both halves of AUDIT §21.8-§21.12 route through one object, `dir_map`:
+Two failures of the tracers route through one object, `dir_map`:
 
-* `sarcomere.fibril_direction` takes a bare **argmax** over the 1.4-2.4 um
-  band. Where three or four myofibrils run in parallel their *lateral
-  packing* lands in that same band, so the patch can return the packing
-  angle -- and `sarcomere.trace`'s ``direction`` rule then does not merely
-  fail to stop a chain laid across the bundle, it **endorses** it, because
-  ``key = (2, -off)`` is the best score available. 18% of contested patches
-  had the two peaks within 15% of each other.
-* Where the map says nothing, nothing constrains. §21.10 measured **67% of
-  chains** sitting where `dir_map` has no opinion at all, and growth accepts
-  0.6% of the windows it opens, so a seed in a NaN patch is unconstrained.
+* `sarcomere.fibril_direction` takes the **argmax** over the sarcomere band.
+  Where several myofibrils run in parallel their *lateral packing* lands in
+  that same band, so the patch can return the packing angle -- and
+  `sarcomere.trace`'s ``direction`` rule then does not merely fail to stop a
+  chain laid across the bundle, it **endorses** it.
+* Where the map says nothing, nothing constrains, and most chains sit there.
 
 A stroke drawn down a visible bundle answers both: it overwrites the packing
 angle where the spectrum got it wrong, and it fills the region the spectrum
-was silent over. **No new algorithm is needed** -- `sarcomere.trace`'s
-``dir_offset`` and `myofibril._Ctx.dir_offset_at` already read that array and
-already own the accept/reject rule. What a hint changes is only *which cells
-of the map are authoritative*.
+is silent over. `sarcomere.trace`'s ``dir_offset`` and
+`myofibril._Ctx.dir_offset_at` already read that array and own the
+accept/reject rule; a hint changes only *which cells of the map are
+authoritative*.
 
-The deal, stated once
----------------------
+The contract
+------------
 A painted patch has **absolute authority**: it overwrites the spectrum, it
-fills NaN, and ``dir_yields`` -- which §21.12 measured as disarming itself
-exactly where a chain is most wrong -- does not fire against it. That is a
-deliberate departure from the rescue-only contract of §20.15, and it is
-justified only because a hand-drawn axis is not the weak evidence an
-off-centre spectral estimate is. It is also why ``DIR_TOL_DEG`` is **not**
-widened for hints: §20.15 measured 30 deg -> 60 deg at three percent more
-links and no movement in the control.
+fills NaN, it is heard from any covering patch and not only a centred one,
+and ``dir_yields`` -- which disarms itself exactly where a chain is most
+wrong -- does not fire against it. That is justified only because a
+hand-drawn axis is not the weak evidence an off-centre spectral estimate is.
+``DIR_TOL_DEG`` is **not** widened for hints. ``dir_lock=None`` changes no
+link.
+
+The map is sampled every ``STRIDE_PX`` while the default band is narrower
+than that, so a stroke can lock no patch at all; count the locked patches
+rather than trusting the drawing.
 
 A hint is an input to a measurement, so a run that used one is not
 comparable with a run that did not. Say so in whatever you report.
@@ -102,8 +102,8 @@ def grid_shape(shape, stride=sarc.STRIDE_PX, patch=sarc.PATCH_PX):
 
     Computed from the image shape rather than read off a ``dir_map``, so
     hints still work with ``use_direction`` off and no map at all -- which is
-    two thirds of the point, since §21.10's unconstrained chains are the ones
-    the spectrum never had an opinion about.
+    the point, since the unconstrained chains are the ones the spectrum has
+    no opinion about.
     """
     h = (int(shape[0]) - int(patch)) // int(stride) + 1
     w = (int(shape[1]) - int(patch)) // int(stride) + 1
@@ -173,8 +173,8 @@ def rasterize(hints, shape, px_um, stride=sarc.STRIDE_PX, patch=sarc.PATCH_PX,
             # ONE angle convention: atan2(dy, dx) mod 180, matching
             # `myofibril._ang` and `trace`'s `conn`. napari points are
             # (row, col), so dy is the row difference. Mixing this with
-            # `regionprops`' row-axis convention silently inverted the
-            # perpendicularity rule once already (AUDIT §20.2) -- do not
+            # `regionprops`' row-axis convention silently inverts the
+            # perpendicularity rule -- do not
             # "fix" the argument order here.
             a = float(np.degrees(np.arctan2(p1[0] - p0[0],
                                             p1[1] - p0[1])) % 180.0)
@@ -196,8 +196,7 @@ def merge(dir_map, ang, lock):
     and a hint must not leak between two rows of a table.
 
     ``dir_map`` may be None (``use_direction`` off, or the spectrum found
-    nothing anywhere), in which case the hints become the whole map. That is
-    the case §21.10 says is two thirds of the chains.
+    nothing anywhere), in which case the hints become the whole map.
     """
     ang = np.asarray(ang, np.float32)
     lock = np.asarray(lock, bool)

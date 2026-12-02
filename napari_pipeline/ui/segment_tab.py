@@ -253,11 +253,10 @@ class SegmentTab(QWidget):
     def _swap_classifier_for_project(self):
         """Point the classifier at the new project, or clear it.
 
-        The model was previously carried across a project switch untouched, so
-        after Browse the *other* project's classifier stayed loaded and would
-        predict on these images -- at the wrong pixel size, on features it was
-        never fitted to, with no indication anything was wrong. A model belongs
-        to a project; it does not follow the user between them.
+        A model belongs to a project; it does not follow the user between
+        them. Carried across a switch, the *other* project's classifier would
+        predict on these images at the wrong pixel size, on features it was
+        never fitted to, with no indication anything was wrong.
         """
         prev = self._model_path
         unsaved = (prev is None and (self.classifier.is_trained
@@ -387,7 +386,7 @@ class SegmentTab(QWidget):
         # asks napari to rebuild the layer's textures in place; the dicts below
         # are then updated one key at a time, so anything that raises part-way
         # leaves ECM pointing at the new shape and Cell at the old one -- which
-        # is the state the reported ValueError was collected from (§18b).
+        # is the state the reported ValueError was collected from.
         if self._layer_shape is not None and self._layer_shape != (H, W):
             self._drop_layer_sets()
         # Built into locals and published together, so a failure part-way

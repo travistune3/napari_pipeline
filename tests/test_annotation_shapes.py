@@ -109,7 +109,7 @@ def test_collect_without_a_recorded_shape_falls_back():
 
 
 # --------------------------------------------------------------------------
-# §18b: the reported sequence -- load an image, Browse to the other project,
+# The crash sequence -- load an image, Browse to the other project,
 # load an image of a different size.
 # --------------------------------------------------------------------------
 

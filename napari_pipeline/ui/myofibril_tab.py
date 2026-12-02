@@ -12,18 +12,17 @@ The design brief was **no black boxes**, and that is what the layout is for:
   caption saying what it does and what moving it costs — nothing is hard-coded
   out of reach;
 * every intermediate array is a layer, including the per-pixel ridge angle
-  (`resp_ang`) that nothing in the codebase has ever consumed;
+  (`resp_ang`);
 * **every search window** is drawn where the tracer looked, in the colour of
   the reason it gave up. Stage S5 is the one that answers "why did this chain
-  stop here", which is the question §20.12 and §20.11 both end at;
+  stop here";
 * the chain table carries every score term separately, so a score is never a
   single unexplained number — you can see which term condemned a chain;
 * the iteration timeline scrubs through the recorded history and **recomputes
   nothing**, so what you are looking at is what the tracer actually did rather
   than a re-run that might land somewhere else.
 
-Read AUDIT §21 before believing any of it, and §19.9 / §20.9 before believing
-that a longer chain is a better one.
+A longer chain is not a better one unless the negative control stays empty.
 """
 
 from pathlib import Path
@@ -132,15 +131,11 @@ _CH = {'Actinin (positive)': 3, 'Collagen (negative control)': 0}
 #: The functions are `projection`'s, the same ones the Segmentation tab's
 #: checkboxes drive, so there is one implementation rather than two.
 #:
-#: **Measured, and the answer is that it changes nothing** (AUDIT §21.14).
-#: `sarcomere_tab` predicted the annulus would be immune, being band-limited,
-#: while the ridge would not. Both halves are wrong: at each method's own
-#: threshold the annulus moves +4.8% and the ridge +5.3%, and **at matched
-#: output both move by less than 1%**. The apparent gain was the contrast
-#: stretch — subtracting alpha·collagen lowers the frame's p99.7 by 1.7–3.3%,
-#: so the fixed threshold lands lower in raw counts. It is kept here because
-#: the bleed-through is real (in-cell rho 0.21–0.63) and a reader will
-#: reasonably ask; the control is how they can see for themselves.
+#: **At matched output it changes nothing** for either filter. At a fixed
+#: threshold it appears to add links, but that is the contrast stretch:
+#: subtracting alpha·collagen lowers the frame's upper percentile, so the
+#: fixed threshold lands lower in raw counts. It is kept because the
+#: bleed-through is real and a reader will reasonably ask.
 _SUPPRESS = {
     'None': None,
     '2-D alpha subtraction': 'post',
@@ -148,28 +143,21 @@ _SUPPRESS = {
 }
 
 #: Stage-1 filter choices: label -> (`sarcomere.stage1` kind, its threshold).
-#: **The threshold belongs to the filter**, not to the module: 0.113 is
-#: meaningless for a Hessian response and 0.0897 is meaningless for the
-#: annulus. Neither is an optimum.
+#: **The threshold belongs to the filter**, not to the module: the annulus
+#: value is meaningless for a Hessian response and vice versa. Neither is an
+#: optimum.
 #:
 #: **This tab defaults to the hybrid, not the annulus**, which is the one
-#: place it departs from the Sarcomere tab. §21.10: the annulus is isotropic,
-#: so it strips the z-line elongation that distinguishes a chain running
-#: along a z-band from one crossing sarcomeres -- §20.12's open problem -- and
-#: leaves 82% of objects round. Measured on 4 CM images, chains running across
-#: the fibrils rather than along them:
-#:
-#:     annulus  82.1% round   28.2% of judgeable chains perpendicular
-#:     ridge    61.4% round   20.9%   (but 15% fewer objects)
-#:     hybrid   72.1% round   18.9%   at the same object yield
-#:
-#: The Sarcomere tab keeps the annulus, because §19 and §20 are measured on
-#: it and its threshold is the one §19.9 calibrated.
+#: place it departs from the Sarcomere tab. The annulus is isotropic, so it
+#: strips the z-line elongation that distinguishes a chain running along a
+#: z-band from one crossing sarcomeres; the hybrid keeps fewer objects round
+#: and draws fewer chains across the fibrils at the same object yield. The
+#: Sarcomere tab keeps the annulus, whose threshold is the calibrated one.
 _FILTERS = {
-    'Hybrid — ridge × annulus (§21.10)': ('hybrid',
+    'Hybrid — ridge × annulus': ('hybrid',
                                           sarc.RIDGE_DEFAULT_THRESHOLD),
     'Annulus — Cao FFT band': ('annulus', sarc.DEFAULT_THRESHOLD),
-    'Ridge — Hessian (§20.12)': ('ridge', sarc.RIDGE_DEFAULT_THRESHOLD),
+    'Ridge — Hessian': ('ridge', sarc.RIDGE_DEFAULT_THRESHOLD),
 }
 
 #: The chain table's columns. Every score term is its own column, which is the
@@ -295,7 +283,7 @@ class MyofibrilTab(QWidget):
         note = QLabel(
             "Exploratory — reads the batch output, writes nothing. Not wired "
             "to batch.py or METRIC_REGISTRY. A longer chain is not a better "
-            "one until the negative controls say so: AUDIT §19.9, §20.9, §21.")
+            "one until the negative controls say so.")
         note.setWordWrap(True)
         note.setStyleSheet("color: #b0b0b0; font-style: italic;")
         outer.addWidget(note)
@@ -349,10 +337,9 @@ class MyofibrilTab(QWidget):
         self.channel_combo = QComboBox()
         self.channel_combo.addItems(list(_CH))
         self.channel_combo.setToolTip(
-            "Actinin against collagen is §19.9's negative control. Collagen "
-            "is cleanly rejected; the clover donor channel is NOT, and is the "
-            "control that can actually price a loosened gate.")
-        form.addRow("Channel (§19.9)", self.channel_combo)
+            "Collagen is the negative control for actinin: it should give "
+            "almost no links. Run the same settings on both.")
+        form.addRow("Channel", self.channel_combo)
         self.px_spin = QDoubleSpinBox()
         self.px_spin.setDecimals(4)
         self.px_spin.setRange(0.01, 2.0)
@@ -367,24 +354,21 @@ class MyofibrilTab(QWidget):
             "Note the mask is applied at THRESHOLD time, not before the "
             "filter: masking first puts a step edge at the cell boundary "
             "whose spectrum is broadband and lands inside the annulus — the "
-            "same reason bandpass mirror-pads rather than zero-pads. Measured "
-            "in AUDIT §21.14.")
+            "same reason bandpass mirror-pads rather than zero-pads.")
         form.addRow(self.cellmask_check)
 
         self.suppress_combo = QComboBox()
         self.suppress_combo.addItems(list(_SUPPRESS))
         self.suppress_combo.setToolTip(
-            "Collagen bleed-through into actinin is real on CM: in-cell "
-            "ρ = 0.21–0.63, residual 2-D alpha 0.16–0.28 after "
+            "Collagen bleed-through into actinin is real on CM, even after "
             "projection.py's per-slice correction.\n\n"
-            "MEASURED, AND IT CHANGES NOTHING (§21.14). At matched output "
-            "— each variant re-thresholded to pass the same fraction of "
-            "in-cell pixels — suppression moves the links by under 1% for "
-            "the annulus AND the hybrid. At each method's own threshold it "
-            "looks like +5%, but that is the contrast stretch: subtracting "
-            "α·collagen lowers the frame's p99.7 by 1.7–3.3%, so the fixed "
-            "threshold lands lower in raw counts. Compare at matched output, "
-            "never at each method's own number.")
+            "At matched output — each variant re-thresholded to pass the "
+            "same fraction of in-cell pixels — suppression changes the links "
+            "negligibly for the annulus and the hybrid. At a fixed threshold "
+            "it appears to add links, but that is the contrast stretch: "
+            "subtracting α·collagen lowers the frame's upper percentile, so "
+            "the threshold lands lower in raw counts. Compare at matched "
+            "output, never at each method's own number.")
         form.addRow("Collagen suppression", self.suppress_combo)
         sv.addLayout(form)
         layout.addWidget(src)
@@ -397,34 +381,32 @@ class MyofibrilTab(QWidget):
         self.filter_combo.currentTextChanged.connect(self._on_filter_changed)
         self.filter_combo.setToolTip(
             "Annulus — Cao's isotropic FFT band. Passes the sarcomere spacing "
-            "in every direction, which is why 85% of z-lines come out round "
-            "and why §20.12 cannot tell a chain along a z-line from one "
+            "in every direction, which is why most z-lines come out round "
+            "and why it cannot tell a chain along a z-line from one "
             "crossing sarcomeres.\n"
             "Ridge — Hessian filter tuned to the z-disk thickness. Keeps "
             "elongation and gives every pixel an orientation (resp_ang), but "
             "has no periodicity gate.\n"
             "Hybrid — ridge gated by the annulus: a pixel must be both "
             "ridge-like and carry the sarcomere spatial frequency. THE "
-            "DEFAULT HERE (§21.10): it cuts chains running across a bundle of "
-            "parallel myofibrils from 28.2% to 18.9% at the same object "
-            "yield, because it keeps the z-line elongation the annulus "
-            "destroys.")
+            "DEFAULT HERE: it draws fewer chains across a bundle of "
+            "parallel myofibrils at the same object yield, because it keeps "
+            "the z-line elongation the annulus destroys.")
         f1 = QFormLayout()
-        f1.addRow("Filter (§20.12)", self.filter_combo)
+        f1.addRow("Filter", self.filter_combo)
         s1v.addLayout(f1)
         s1v.addWidget(self._param(
             'thresh', "Threshold", 0.0005, 0.5,
             sarc.RIDGE_DEFAULT_THRESHOLD, 4,
-            "The global stage-1 gate, and §19.9 says it is the whole "
-            "ballgame — it must be ABSOLUTE, never a percentile. A percentile "
-            "passes a fixed fraction of pixels whatever the input, which made "
-            "collagen produce as many z-lines as actinin. A threshold belongs "
-            "to its filter: 0.113 is the annulus value, 0.0897 the ridge's, "
-            "and neither is an optimum."))
+            "The global stage-1 gate. It must be ABSOLUTE, never a "
+            "percentile: a percentile passes a fixed fraction of pixels "
+            "whatever the input, so collagen would produce as many z-lines "
+            "as actinin. A threshold belongs to its filter, and neither "
+            "default is an optimum."))
         s1v.addWidget(self._param(
             'sigma_lo', "Ridge σ, low (µm)", 0.05, 1.0,
             sarc.RIDGE_SIGMAS_UM[0], 3,
-            "Set by the z-disk THICKNESS (~3.5 px = 0.63 µm), not its length. "
+            "Set by the z-disk THICKNESS, not its length. "
             "Ignored by the annulus."))
         s1v.addWidget(self._param(
             'sigma_hi', "Ridge σ, high (µm)", 0.05, 1.0,
@@ -432,15 +414,15 @@ class MyofibrilTab(QWidget):
             "The coarsest ridge scale. Defaults are 1.0 and 2.0 px."))
         s1v.addWidget(self._param(
             'sl_lo', "Band, low (µm)", 0.8, 1.8, 1.2, 2,
-            "Inner edge of the sarcomere frequency band (§19.5 B)."))
+            "Inner edge of the sarcomere frequency band."))
         s1v.addWidget(self._param(
             'sl_hi', "Band, high (µm)", 1.9, 3.5, 2.6, 2,
             "Outer edge of the band. The measured length is 1.84 µm."))
         s1v.addWidget(self._check(
-            'split', "Split merged z-disks (§20.9)", True,
+            'split', "Split merged z-disks", True,
             "Watershed blobs holding more than one z-disk, on the RAW "
             "channel. The bandpass has one peak per blob by construction, so "
-            "splitting on it does nothing. Worth ~10% more objects."))
+            "splitting on it does nothing."))
         layout.addWidget(s1)
 
         # ---- Direction hints ----
@@ -453,8 +435,8 @@ class MyofibrilTab(QWidget):
             "lands in the same band as the striation, so the spectrum can "
             "return the packing angle and the tracer chains across the "
             "bundle. A stroke down a bundle overrules it, and fills in the "
-            "two thirds of the image the spectrum says nothing about "
-            "(§21.8–§21.12). A painted patch is absolute: it overwrites the "
+            "parts of the image the spectrum says nothing about. A painted "
+            "patch is absolute: it overwrites the "
             "spectrum, it fills NaN, and the chain cannot overrule it.")
         cap.setWordWrap(True)
         cap.setStyleSheet("color: #9a9a9a; font-style: italic; font-size: 10px;")
@@ -487,7 +469,7 @@ class MyofibrilTab(QWidget):
         self._params['hint_width_um'].valueChanged.connect(self._on_hint_width)
         hbv.addWidget(self._check(
             'hint_enable', "Apply hints", True,
-            "Off is the audited path, bit-identical — dir_lock=None changes "
+            "Off is the unhinted path, bit-identical — dir_lock=None changes "
             "not one link. Present so a hint can be A/B'd without deleting "
             "it, which is the only way to say what it bought."))
 
@@ -521,16 +503,15 @@ class MyofibrilTab(QWidget):
         sd = QGroupBox("Seed — sarcomere.trace, unchanged")
         sdv = QVBoxLayout(sd)
         cap = QLabel(
-            "The audited reciprocal-support test is reused as the seeding "
-            "rule rather than replaced: §20.9 measured it as the thing that "
-            "discriminates (collagen links 31 → 3 while actinin keeps two "
-            "thirds). Its four-collinear-disk floor is inherited on purpose.")
+            "The reciprocal-support test is reused as the seeding rule "
+            "rather than replaced, because it is what rejects the collagen "
+            "control. Its four-collinear-disk floor is inherited on purpose.")
         cap.setWordWrap(True)
         cap.setStyleSheet("color: #9a9a9a; font-style: italic; font-size: 10px;")
         sdv.addWidget(cap)
         sdv.addWidget(self._param(
             'd_lo_um', "Chain gate, low (µm)", 0.8, 1.8, 1.2, 2,
-            "§19.5 sweep C: the chain-derived sarcomere length follows the "
+            "The chain-derived sarcomere length follows the "
             "MIDPOINT of this gate, which is why it is not a measurement of "
             "length. Quote sarcomere.patch_maps instead."))
         sdv.addWidget(self._param(
@@ -538,42 +519,38 @@ class MyofibrilTab(QWidget):
             "The far edge of the seeding gate. Growth does NOT use it — it "
             "predicts from each chain's own median spacing."))
         sdv.addWidget(self._check(
-            'reciprocal', "Reciprocal support (§20.9)", True,
+            'reciprocal', "Reciprocal support", True,
             "Keep a seed link only if BOTH ends show a fibril axis through "
             "them. Off, an isolated pair a sarcomere apart counts as a "
             "myofibril and the negative control collapses."))
         sdv.addWidget(self._check(
             'seed_dir_yields',
-            "  … let a seed chain overrule the direction map (§21.12)", False,
+            "  … let a seed chain overrule the direction map", False,
             "sarcomere.trace defaults this ON: where two myofibrils cross, "
             "the patch spectrum names whichever dominates and the other's "
-            "links are refused, so overruling the map recovers 9% of chain "
-            "ends (§20.14). But it overrules the map PRECISELY WHEN THE CHAIN "
+            "links are refused, so overruling the map lets the chain "
+            "continue. But it overrules the map PRECISELY WHEN THE CHAIN "
             "DISAGREES WITH IT — which is also the signature of a chain "
             "running the wrong way, so the more wrong a chain is the more "
             "readily the one rule that would stop it disarms itself. A chain "
-            "crossing a bundle of parallel myofibrils disagrees by ~70° at "
-            "every step and sails through. OFF here: cross-fibril chains "
-            "19.2% → 7.1%, and with the tie-break too 4.9%, while the correct "
-            "chains rise 84 → 97. Costs 2.6% of links."))
+            "crossing a bundle of parallel myofibrils disagrees at every "
+            "step and sails through. OFF here: cross-fibril chains fall "
+            "sharply and correctly aligned chains rise, for a small cost in "
+            "links."))
         sdv.addWidget(self._check(
             'dir_tiebreak',
-            "  … break tied directions with the ridge angle (§21.8)", True,
-            "Where 3–4 myofibrils run in parallel their LATERAL spacing also "
-            "lands in the 1.4–2.4 µm band, so the patch spectrum carries two "
-            "peaks tens of degrees apart — the striation along the fibrils "
-            "and the packing across them — and a bare argmax returns "
-            "whichever is larger. On one CM image, 18% of contested patches "
-            "had the two within 15% of each other: a few percent of "
-            "prominence deciding a 45–90° question, which is what draws a "
-            "chain ACROSS a bundle of parallel myofibrils and then makes the "
-            "direction rule endorse it. The z-disks run across the fibril, so "
-            "the ridge angle + 90° picks the right peak — an independent "
-            "measurement, 14.6° from the argmax against 56.8° from its "
-            "rival."))
+            "  … break tied directions with the ridge angle", True,
+            "Where several myofibrils run in parallel their LATERAL spacing "
+            "also lands in the sarcomere band, so the patch spectrum carries "
+            "two peaks tens of degrees apart — the striation along the "
+            "fibrils and the packing across them — and a bare argmax returns "
+            "whichever is larger. When the two are close, that draws a chain "
+            "ACROSS the bundle and makes the direction rule endorse it. The "
+            "z-disks run across the fibril, so the ridge angle + 90° — an "
+            "independent measurement — picks the right peak."))
         sdv.addWidget(self._check(
             'use_direction', "Constrain to the spectral fibril direction", True,
-            "85% of z-lines here are round, so Cao's orientation rules cannot "
+            "Most z-lines here are round, so Cao's orientation rules cannot "
             "fire. Off, the tracer connects nearest neighbours in whatever "
             "direction they happen to lie."))
         sdv.addWidget(self._param(
@@ -603,8 +580,8 @@ class MyofibrilTab(QWidget):
         grv.addWidget(self._param(
             'grow_along_um', "Window half-length, along (µm)", 0.05, 1.5,
             myo.GROW_ALONG_UM, 2,
-            "Tolerance on WHERE along the axis the next z-disk sits. 0.55 µm "
-            "is 30% of the 1.84 µm spacing."))
+            "Tolerance on WHERE along the axis the next z-disk sits, as a "
+            "fraction of the sarcomere spacing."))
         grv.addWidget(self._param(
             'grow_across_um', "Window half-width, across (µm)", 0.05, 1.5,
             myo.GROW_ACROSS_UM, 2,
@@ -623,22 +600,19 @@ class MyofibrilTab(QWidget):
             "claims to continue the chain — if it bends, the prediction was "
             "wrong."))
         grv.addWidget(self._check(
-            'grow_redetect', "Re-detect inside the window (§21.3: LEAVE OFF)",
+            'grow_redetect', "Re-detect inside the window (LEAVE OFF)",
             False,
-            "Measured and rejected. On, actinin chains lengthen (median 4 → "
-            "11, z-disks in chains ≥8 0.28 → 0.88) and the CLOVER negative "
-            "control lengthens exactly as much (4 → 11.2, 0.03 → 0.88); the "
-            "link ratio holds at 3.6 → 3.5 only because both sides scale "
-            "together. The §20.4 angle test moves the wrong way too, 32.3° → "
-            "36.1° towards the 45° chance line. The window being small and "
-            "evidence-conditioned did not save it. Here to be seen, not to "
-            "be used."))
+            "Rejected by the controls. On, the clover channel's chains "
+            "lengthen exactly as much as actinin's, and links depart further "
+            "from the independently measured fibril direction. A link ratio "
+            "cannot see this because both sides scale together. Here to be "
+            "seen, not to be used."))
         grv.addWidget(self._param(
             'grow_thresh_frac', "Local threshold, × global", 0.1, 1.0,
             myo.GROW_THRESH_FRAC, 2,
             "How far the threshold drops INSIDE a predicted window. A global "
-            "threshold at 0.6× would be §19.9's failure wearing different "
-            "clothes; this is affordable here and nowhere else."))
+            "threshold this low would pass structure in any channel; only "
+            "used with re-detection on."))
         grv.addWidget(self._param(
             'grow_min_area_um2', "Smallest re-detected blob (µm²)", 0.01, 0.5,
             myo.GROW_MIN_AREA_UM2, 3,
@@ -646,9 +620,8 @@ class MyofibrilTab(QWidget):
         grv.addWidget(self._param(
             'grow_resp_frac', "Response floor, × the chain's own median",
             0.0, 1.0, myo.GROW_RESP_FRAC, 2,
-            "Stops a chain trailing off into noise at its ends. Measured on "
-            "CM actinin, 23% of chain ends sat below 0.7× their chain's "
-            "interior median and 5% below 0.5×. RELATIVE on purpose — an "
+            "Stops a chain trailing off into noise at its ends. RELATIVE on "
+            "purpose — an "
             "absolute floor is just the global threshold again, and a dim "
             "myofibril is still a myofibril; a chain end much weaker than the "
             "rest of itself is not. 0 disables."))
@@ -658,8 +631,8 @@ class MyofibrilTab(QWidget):
         co = QGroupBox("Contend — the backtrack the greedy loop lacks")
         cov = QVBoxLayout(co)
         cap = QLabel(
-            "§20.11 measured 28% of chain ends as 'contended': cleared every "
-            "rule, lost to a better partner, no undo. One early wrong link "
+            "Many chain ends are 'contended': cleared every rule, lost to a "
+            "better partner, no undo. One early wrong link "
             "permanently caps a real myofibril while the disk it took sits in "
             "a fake pair.")
         cap.setWordWrap(True)
@@ -695,7 +668,7 @@ class MyofibrilTab(QWidget):
             "later iteration can rebuild them differently."))
         for key, label, cap_text in (
             ('w_length', "weight: length",
-             "min(n / 8, 1). Eight is where §20.9's headline statistic sits."),
+             "min(n / n_ref, 1)."),
             ('w_straight', "weight: straightness",
              "(mean interior bend − 90) / 90. 180° is dead straight."),
             ('w_spacing', "weight: spacing regularity",
@@ -709,12 +682,11 @@ class MyofibrilTab(QWidget):
              "the threshold already gated this — corroboration, not "
              "evidence."),
             ('w_perp', "weight: perpendicularity (resp_ang)",
-             "OFF by default. resp_ang is computed by stage1 and has NEVER "
-             "been consumed; it is the one per-pixel signal that could "
+             "OFF by default. resp_ang is the per-pixel signal that could "
              "separate a chain running ALONG a z-line from one crossing "
-             "sarcomeres (§20.12). Unmeasured here, so it enters at zero "
-             "until run_controls.py says otherwise. Needs the ridge or "
-             "hybrid filter — the annulus has no per-pixel angle."),
+             "sarcomeres, but as a score term it does not discriminate. "
+             "Needs the ridge or hybrid filter — the annulus has no "
+             "per-pixel angle."),
         ):
             prv.addWidget(self._param(
                 key, label, 0.0, 3.0,
@@ -740,7 +712,7 @@ class MyofibrilTab(QWidget):
             "The loop stops at a fixed point, or when the state repeats — "
             "prune and seed trading the same chain back and forth is not "
             "progress. This is the ceiling either way."))
-        self.patch_check = QCheckBox("Patch period maps (§19.2, slow)")
+        self.patch_check = QCheckBox("Patch period maps (slow)")
         lov.addWidget(self.patch_check)
         self.live_check = QCheckBox("Re-run as a slider moves")
         self.live_check.setToolTip(
@@ -846,7 +818,7 @@ class MyofibrilTab(QWidget):
         A threshold belongs to a statistic, not to a module -- leaving 0.113
         in place after switching to a Hessian response would silently produce
         a mask from a number calibrated for something else, which is how
-        `fibril_direction` shipped gated at `PROM_MIN` (§20.8).
+        `fibril_direction` shipped gated at `PROM_MIN`.
         """
         _kind, thr = _FILTERS[label]
         self._params['thresh'].setValue(thr)
@@ -1126,7 +1098,7 @@ class MyofibrilTab(QWidget):
 
         Computed on the **Qt thread** and handed to the worker as two plain
         arrays: the worker must not read a widget or touch a napari layer.
-        None means there is nothing to apply and the run is the audited path,
+        None means there is nothing to apply and the run is the unhinted path,
         bit-identical.
         """
         strokes = self._strokes()
@@ -1140,8 +1112,8 @@ class MyofibrilTab(QWidget):
 
         The locked count is the number that says whether a stroke did
         anything: the map is sampled every 32 px and a narrow hint can miss
-        every patch centre. The NaN count is the §21.10 half — patches the
-        spectrum had no opinion about at all.
+        every patch centre. The NaN count is the patches the spectrum had no
+        opinion about at all.
         """
         lbl = self.__dict__.get('hint_label')
         if lbl is None:
@@ -1319,7 +1291,7 @@ class MyofibrilTab(QWidget):
                     # `fibril_direction` reads the raw image, not the stage-1
                     # output, so the ridge angle it needs is computed here
                     # whatever filter stage 1 is set to -- the annulus has
-                    # none of its own, which is exactly §20.12.
+                    # none of its own.
                     rr, ra = ((resp, resp_ang) if resp_ang is not None
                               else sarc.ridge_response(img, px))
                     dir_map, _prom = sarc.fibril_direction(
@@ -1327,7 +1299,7 @@ class MyofibrilTab(QWidget):
                 else:
                     dir_map, _prom = sarc.fibril_direction(img, px)
             # Hand-drawn axes overwrite the spectrum where they were painted
-            # and fill it where it was silent (§21.8-§21.12). `merge` returns
+            # and fill it where it was silent. `merge` returns
             # a fresh array, so the spectral map is not mutated.
             spectral = dir_map
             dir_lock = None
@@ -1598,8 +1570,8 @@ class MyofibrilTab(QWidget):
         """`resp_ang` as subsampled bars, on the pixels that carry a response.
 
         Off by default: it is a per-pixel field and drawing all of it is
-        unreadable. It is here at all because `stage1` has computed it since
-        §20.12 and nothing has ever looked at it.
+        unreadable. It is drawn so the per-pixel ridge angle `stage1`
+        computes can be checked by eye.
         """
         if ang is None:
             return np.empty((0, 2, 2), np.float32)
@@ -1726,7 +1698,7 @@ class MyofibrilTab(QWidget):
             f"gaps, not counted)",
             f"chain SL       : {np.median(Lm):.3f} µm" if Lm.size
             else "chain SL       : n/a",
-            f"gate midpoint  : {mid:.3f} µm   <- §19.5: quote the SPECTRAL "
+            f"gate midpoint  : {mid:.3f} µm   <- quote the SPECTRAL "
             f"length, not this",
             f"score          : median {np.median(sc):.3f}, min {sc.min():.3f}"
             if sc.size else "score          : n/a",
@@ -1742,7 +1714,7 @@ class MyofibrilTab(QWidget):
         # hinted run is a result nobody can reproduce.
         lock = res.get('dir_lock')
         if lock is None:
-            lines.append("direction hints: none — the audited path")
+            lines.append("direction hints: none — the unhinted path")
         else:
             lock = np.asarray(lock, bool)
             spec = res.get('dir_spectral')

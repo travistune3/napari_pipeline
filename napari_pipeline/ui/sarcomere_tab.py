@@ -6,19 +6,18 @@ pipeline state. It reads a ``*_segmented.tiff`` the way the Review tab does,
 so the actinin projection (channel 3) and the cell labels (channel 4) come
 straight off disk with no re-projection.
 
-The controls are the parameters that AUDIT §19's sweeps moved, so the findings
-can be seen rather than read:
+The controls are the parameters that matter, so their effect can be seen:
 
-  * **Channel** — actinin against collagen is §19.9's negative control.
-  * **Threshold** — §19.5 sweep A: the z-line count moves several-fold and the
-    sarcomere length does not.
-  * **Chain gate** — §19.5 sweep C: the chain's sarcomere length follows the
-    midpoint of this gate, which is why it is not a measurement of length.
-  * **Fibril direction** — §20.4/§20.5: 85% of the z-lines here are round, so
-    Cao's orientation rules cannot fire and the links land at chance without
-    this. Turning it off is what the tracer used to do.
-  * **Patch maps** — §19.2/§19.3: where a period is actually detectable, which
-    is not where the field looks most organised.
+  * **Channel** — collagen is the negative control for actinin.
+  * **Threshold** — the z-line count moves several-fold and the sarcomere
+    length does not.
+  * **Chain gate** — the chain's sarcomere length follows the midpoint of
+    this gate, which is why it is not a measurement of length.
+  * **Fibril direction** — most z-lines here are round, so Cao's orientation
+    rules cannot fire and the links land at chance without this. Off is Cao's
+    method unaided.
+  * **Patch maps** — where a period is actually detectable, which is not
+    where the field looks most organised.
 """
 
 from pathlib import Path
@@ -129,7 +128,7 @@ _CH = {'Actinin (positive)': 3, 'Collagen (negative control)': 0}
 #: annulus. Neither is an optimum -- see the constants in `sarcomere.py`.
 _FILTERS = {
     'Annulus — Cao FFT band': ('annulus', sarc.DEFAULT_THRESHOLD),
-    'Ridge — Hessian (§20.12)': ('ridge', sarc.RIDGE_DEFAULT_THRESHOLD),
+    'Ridge — Hessian': ('ridge', sarc.RIDGE_DEFAULT_THRESHOLD),
     'Hybrid — ridge × annulus': ('hybrid', sarc.RIDGE_DEFAULT_THRESHOLD),
 }
 
@@ -171,7 +170,7 @@ class SarcomereTab(QWidget):
         # a collected worker takes its signals object with it and the
         # completion callback then raises from inside the Qt thread. A set,
         # not a single slot: picking a second file before the first has
-        # loaded used to overwrite the slot and drop the running worker.
+        # loaded would overwrite a slot and drop the running worker.
         self._workers = set()
         # Loads and detections both outlive the click that started them, so
         # each carries the token it was started under and a result from a
@@ -197,8 +196,8 @@ class SarcomereTab(QWidget):
         layout = QVBoxLayout(self)
 
         note = QLabel(
-            "Exploratory — reads the batch output, writes nothing. "
-            "See AUDIT §18–§20.")
+            "Exploratory — reads the batch output, writes nothing. Not wired "
+            "to batch.py or METRIC_REGISTRY.")
         note.setWordWrap(True)
         note.setStyleSheet("color: #b0b0b0; font-style: italic;")
         layout.addWidget(note)
@@ -267,7 +266,7 @@ class SarcomereTab(QWidget):
 
         self.channel_combo = QComboBox()
         self.channel_combo.addItems(list(_CH))
-        form.addRow("Channel (§19.9)", self.channel_combo)
+        form.addRow("Channel", self.channel_combo)
 
         self.px_spin = QDoubleSpinBox()
         self.px_spin.setDecimals(4)
@@ -281,14 +280,13 @@ class SarcomereTab(QWidget):
         self.filter_combo.currentTextChanged.connect(self._on_filter_changed)
         self.filter_combo.setToolTip(
             "Annulus — Cao's isotropic FFT band. Passes the sarcomere spacing "
-            "in every direction, which is why 85% of z-lines come out round "
-            "(§20.12).\n"
+            "in every direction, which is why most z-lines come out round.\n"
             "Ridge — Hessian filter tuned to the z-disk thickness. Keeps "
             "elongation and gives every pixel an orientation, but has no "
             "periodicity gate.\n"
             "Hybrid — ridge gated by the annulus: a pixel must be both "
             "ridge-like and carry the sarcomere spatial frequency.")
-        form.addRow("Stage 1 filter (§20.12)", self.filter_combo)
+        form.addRow("Stage 1 filter", self.filter_combo)
 
         srow = QHBoxLayout()
         self.sigma_lo = self._spin(0.05, 1.00, sarc.RIDGE_SIGMAS_UM[0])
@@ -321,7 +319,7 @@ class SarcomereTab(QWidget):
         self.thresh_spin.valueChanged.connect(self._on_thresh_spin)
         trow.addWidget(self.thresh_slider, 1)
         trow.addWidget(self.thresh_spin)
-        form.addRow("Threshold (§19.5 A)", self._wrap(trow))
+        form.addRow("Threshold", self._wrap(trow))
 
         self.live_check = QCheckBox("Re-detect as the slider moves")
         self.live_check.setToolTip(
@@ -332,28 +330,26 @@ class SarcomereTab(QWidget):
         self.suppress_combo = QComboBox()
         self.suppress_combo.addItems(list(_SUPPRESS))
         self.suppress_combo.setToolTip(
-            "Collagen bleed-through into actinin is real here — ρ = 0.21–0.63 "
-            "in-cell, residual alpha 0.16–0.28 after the per-slice correction "
-            "in projection.py. This tab used to predict that the annulus "
-            "would be immune and the ridge would not. BOTH HALVES ARE WRONG "
-            "(§21.14): at matched output neither moves by as much as 1%, and "
-            "the +5% you see at each method's own threshold is the contrast "
-            "stretch shifting, not z-lines appearing.")
+            "Collagen bleed-through into actinin is real here, even after "
+            "the per-slice correction in projection.py. It does not affect "
+            "z-line detection by either filter: at matched output neither "
+            "moves appreciably, and the gain you see at a fixed threshold is "
+            "the contrast stretch shifting, not z-lines appearing.")
         form.addRow("Collagen suppression", self.suppress_combo)
 
         brow = QHBoxLayout()
         self.band_lo = self._spin(0.8, 1.8, 1.2)
         self.band_hi = self._spin(1.9, 3.5, 2.6)
         brow.addWidget(self.band_lo); brow.addWidget(QLabel("–")); brow.addWidget(self.band_hi)
-        form.addRow("Band µm (§19.5 B)", self._wrap(brow))
+        form.addRow("Band µm", self._wrap(brow))
 
         grow = QHBoxLayout()
         self.gate_lo = self._spin(0.8, 1.8, 1.2)
         self.gate_hi = self._spin(1.9, 3.5, 2.6)
         grow.addWidget(self.gate_lo); grow.addWidget(QLabel("–")); grow.addWidget(self.gate_hi)
-        form.addRow("Chain gate µm (§19.5 C)", self._wrap(grow))
+        form.addRow("Chain gate µm", self._wrap(grow))
 
-        self.split_check = QCheckBox("Split merged z-disks (§20.9)")
+        self.split_check = QCheckBox("Split merged z-disks")
         self.split_check.setChecked(True)
         self.split_check.setToolTip(
             "Watershed blobs that hold more than one z-disk, on the raw "
@@ -361,7 +357,7 @@ class SarcomereTab(QWidget):
             "splitting on it does nothing.")
         form.addRow(self.split_check)
 
-        self.recip_check = QCheckBox("Reciprocal support (§20.9)")
+        self.recip_check = QCheckBox("Reciprocal support")
         self.recip_check.setChecked(True)
         self.recip_check.setToolTip(
             "Keep a link only if both ends show a fibril axis through them — "
@@ -374,28 +370,28 @@ class SarcomereTab(QWidget):
             "Constrain links to the spectral fibril direction")
         self.dir_check.setChecked(True)
         self.dir_check.setToolTip(
-            "85% of the z-lines here are round, so Cao's orientation rules "
+            "Most z-lines here are round, so Cao's orientation rules "
             "cannot fire. Off, the tracer connects nearest neighbours in "
             "whatever direction they happen to lie.")
         form.addRow(self.dir_check)
 
-        self.reject_check = QCheckBox("Record rejected links (§20.11)")
+        self.reject_check = QCheckBox("Record rejected links")
         self.reject_check.setChecked(True)
         self.reject_check.setToolTip(
             "Draw the candidate links a rule threw away, one layer per rule, "
-            "so the layer-list checkboxes filter them. `trace` evaluates only "
-            "~2500 candidate pairs on a 1024² image, so this is free.")
+            "so the layer-list checkboxes filter them. `trace` evaluates few "
+            "enough candidate pairs that this is free.")
         form.addRow(self.reject_check)
 
         self.ends_only_check = QCheckBox("  … only at chain ends")
         self.ends_only_check.setToolTip(
-            "§20.11 asked what lies beyond a chain *end*, which is a narrower "
+            "What lies beyond a chain *end* is a narrower "
             "question than what the tracer refused anywhere. Off, every "
             "refused pair is drawn.")
         self.ends_only_check.toggled.connect(self._redraw_pending)
         form.addRow(self.ends_only_check)
 
-        self.patch_check = QCheckBox("Patch period maps (§19.2, slow)")
+        self.patch_check = QCheckBox("Patch period maps (slow)")
         form.addRow(self.patch_check)
 
         self.run_btn = QPushButton("Detect")
@@ -448,7 +444,7 @@ class SarcomereTab(QWidget):
         A threshold belongs to a statistic, not to a module -- leaving 0.113 in
         place after switching to a Hessian response would silently produce a
         mask from a number calibrated for something else, which is how
-        `fibril_direction` shipped gated at `PROM_MIN` (§20.8).
+        `fibril_direction` shipped gated at `PROM_MIN`.
         """
         kind, thr = _FILTERS[label]
         self.thresh_spin.setValue(thr)          # syncs the slider via signal
@@ -642,12 +638,9 @@ class SarcomereTab(QWidget):
             if n in self.viewer.layers:
                 self.viewer.layers.remove(n)
 
-    # The five layer helpers below are one-line delegations to
-    # `ui.layers`. They were private methods here until the Myofibril tab
-    # needed the same ones; the bodies moved rather than being copied, so
-    # `set_data`'s fix for the hidden-layer stale-`_indices_view` IndexError
-    # exists once. `tests/test_sarcomere_layers.py` passes unedited across
-    # the move, which is what says the delegation is behaviour-identical.
+    # The five layer helpers below are one-line delegations to `ui.layers`,
+    # shared with the Myofibril tab so `set_data`'s fix for the hidden-layer
+    # stale-`_indices_view` IndexError exists once.
     _set_data = staticmethod(layers.set_data)
     _edge_colors = staticmethod(layers.edge_colors)
 
@@ -687,9 +680,9 @@ class SarcomereTab(QWidget):
     def _orient_vectors(objs, px_um):
         """Centred orientation bars for the objects that have an orientation.
 
-        Only the non-round objects appear, which on this data is 15-25% of
-        them (AUDIT §20.1) -- and seeing how few there are, directly, is the
-        point of the layer. napari draws a vector *from* its origin, so each
+        Only the non-round objects appear, which on this data is a minority
+        -- and seeing how few there are, directly, is the point of the
+        layer. napari draws a vector *from* its origin, so each
         bar starts half a length back from the centroid to sit centred on it.
         """
         rows = [o for o in objs if not o['round'] and np.isfinite(o['ang'])]
@@ -729,20 +722,14 @@ class SarcomereTab(QWidget):
         Reuses `projection`'s own functions -- the same ones the Segmentation
         tab's two checkboxes drive -- rather than a second implementation.
 
-        Measured on CM: bleed-through is real (in-cell rho 0.21-0.63, residual
-        2-D alpha 0.16-0.28 after `project_actinin`'s per-slice correction).
-
-        **The prediction that used to stand here has been tested and is
-        wrong** (AUDIT §21.14). It said the annulus would be immune, being
-        band-limited, and the ridge would not. At each method's own threshold
-        the annulus moves +4.8% of links and the ridge +5.3% -- the annulus is
-        not immune -- and **at matched output, where each variant is
-        re-thresholded to pass the same fraction of in-cell pixels, both move
-        by under 1%**. The apparent effect was the contrast stretch:
-        subtracting alpha*collagen lowers the frame's p99.7 by 1.7-3.3%, so a
-        fixed threshold in stretched units lands lower in raw counts.
-
-        Bleed-through does not affect z-line detection by either filter. The
+        Bleed-through is real on CM, even after `project_actinin`'s per-slice
+        correction, but it does not affect z-line detection by either filter:
+        **at matched output, where each variant is re-thresholded to pass the
+        same fraction of in-cell pixels, neither moves appreciably**. At a
+        fixed threshold it appears to add links; that is the contrast stretch,
+        since subtracting alpha*collagen lowers the frame's upper percentile
+        and a fixed threshold in stretched units lands lower in raw counts.
+        Being band-limited does not make the annulus immune. The
         control stays because the bleed-through is real and a reader will
         reasonably ask.
         """
@@ -763,10 +750,9 @@ class SarcomereTab(QWidget):
 
     @staticmethod
     def _chain_ends(chains):
-        """The objects with a free end -- §20.11's population.
+        """The objects with a free end.
 
-        "What lies beyond a chain end" is the question that measurement asked,
-        and it is a different question from "what did the tracer refuse
+        "What lies beyond a chain end" is a different question from "what did the tracer refuse
         anywhere", so the narrowing is offered rather than assumed.
         """
         return {c[0] for c in chains} | {c[-1] for c in chains}
@@ -823,7 +809,7 @@ class SarcomereTab(QWidget):
         P = (np.array([[o['y'], o['x']] for o in objs]) if objs
              else np.empty((0, 2), float))
         # Coloured by whether a myofibril claimed the object, not by `round`:
-        # 85% are round, so that told you nothing, while the unclaimed ones are
+        # most are round, so that tells you nothing, while the unclaimed ones are
         # the residue the reciprocal test could find no context for.
         traced = res.get('traced')
         if traced is None:
@@ -956,7 +942,7 @@ class SarcomereTab(QWidget):
                 f"patches        : {int(ok.sum())} of {tot} above the 1/f null",
                 f"spectral SL    : {np.nanmedian(lam_map):.3f} µm   <- no tuning parameter"
                 if ok.any() else "spectral SL    : n/a",
-                f"(dataset value, §19.2: {sarc.DEFAULT_SL_UM:.2f} µm)",
+                f"(dataset value: {sarc.DEFAULT_SL_UM:.2f} µm)",
             ]
         return "\n".join(lines)
 

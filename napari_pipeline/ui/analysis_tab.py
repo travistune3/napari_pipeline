@@ -1,8 +1,9 @@
 # -*- coding: utf-8 -*-
 """Analysis tab: measure a batch, group it, and compare groups.
 
-The statistical unit is selectable and defaults to the mouse — see
-docs/AUDIT.md for why pooling adhesions is wrong here.
+The statistical unit is selectable and defaults to the mouse: images and
+adhesions are repeated measures within a mouse, so testing on pooled adhesions
+pseudoreplicates.
 """
 
 import json
@@ -361,13 +362,13 @@ class AnalysisTab(QWidget):
         Bin range is derived from the data so negative values are shown automatically.
         Scatter uses downsampled points (≤3000 per group) with rasterization.
         """
-        # The skeleton panel is labelled as retired rather than dropped: the
-        # column is still computed, and seeing *why* it is untrustworthy next
-        # to the two panels that are fine is more use than a silent gap.
+        # The skeleton panel is labelled as untrustworthy rather than dropped:
+        # seeing *why* next to the two panels that are fine is more use than a
+        # silent gap.
         dist_cols   = ['dist_to_ecm_um', 'dist_to_skeleton_um', 'dist_to_cell_um']
         dist_labels = ['ECM boundary (µm)',
-                       'ECM skeleton (µm) — ⛔ RETIRED, skeleton collapses at\n'
-                       'high ECM coverage; see docs/AUDIT.md O1',
+                       'ECM skeleton (µm) — ⛔ UNRELIABLE, skeleton collapses\n'
+                       'at high ECM coverage',
                        'Cell boundary (µm)']
 
         rng = np.random.default_rng(0)
@@ -988,12 +989,10 @@ class AnalysisTab(QWidget):
         meta = METRIC_META.get(name, {})
         desc = meta.get('description', '')
         if meta.get('depends_on') == 'ecm_mask' and not meta.get('retired'):
-            desc += ('  ⚠ Derived from the ECM mask, which covers a median 64% '
-                     'of the field here. The skeleton-based metrics that track '
-                     'that coverage at |rho| up to 0.87 have been retired; the '
-                     'ones left are the least coupled, but a difference here '
-                     'can still be produced by coverage alone. See '
-                     'docs/AUDIT.md O1.')
+            desc += ('  ⚠ Derived from the ECM mask. Where the ECM channel '
+                     'is a proxy the mask over-calls matrix, and a difference '
+                     'here can be produced by ECM coverage alone. Check the '
+                     'ECM mask by eye in the Review tab.')
         self.metric_desc_label.setText(desc)
         if name == 'Force vs Distance':
             self._plot_force_vs_distance()

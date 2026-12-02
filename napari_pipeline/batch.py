@@ -646,8 +646,8 @@ def run_batch(file_list, params, output_dir, lut_eff, lut_force,
         out_path = output_dir / f'{genotype}_segmented.tiff'
         print(f"Saving {genotype}: {stacked.shape} -> {out_path}")
         tifffile.imwrite(str(out_path), stacked)
-        # Sidecar: one source filename per stack slice, in order. Kept for
-        # compatibility with outputs written before the manifest existed.
+        # Sidecar: one source filename per stack slice, in order. Readers fall
+        # back to it when a manifest is absent.
         legacy = out_path.with_suffix('.filenames.txt')
         legacy.write_text('\n'.join(fi['filename'] for fi in infos) + '\n')
         # Full per-slice identity, including the mouse each image came from.

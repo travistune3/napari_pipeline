@@ -56,9 +56,9 @@ def test_a_straight_run_of_eight_is_one_chain():
 
 
 def test_an_isolated_pair_is_never_seeded():
-    """The four-disk floor is inherited from the audited seeding rule.
+    """The four-disk floor is inherited from the seeding rule.
 
-    Two blobs a sarcomere apart are not a myofibril (§20.9), and nothing in
+    Two blobs a sarcomere apart are not a myofibril, and nothing in
     the growth phases can conjure a chain that seeding never made -- growth
     extends chains, it does not create them.
     """
@@ -113,12 +113,11 @@ def test_a_gap_with_a_faint_blob_is_found_by_local_re_detection():
 
 
 def test_local_re_detection_is_off_by_default():
-    """AUDIT §21.3 measured it and rejected it; the default records that.
+    """The controls reject it; the default records that.
 
-    With it on, the clover negative control's chains lengthen exactly as much
-    as actinin's (median 4 -> 11.2 against 4 -> 11, z-disks in chains >= 8
-    0.03 -> 0.88 against 0.28 -> 0.88). The capability is kept so the
-    measurement can be reproduced, not because it is recommended.
+    With it on, the clover channel's chains lengthen exactly as much as
+    actinin's. The capability is kept so the measurement can be reproduced,
+    not because it is recommended.
     """
     pts = _line(8)
     gap = pts.pop(5)
@@ -358,10 +357,10 @@ def test_the_input_object_list_is_not_mutated():
 
 
 def test_the_seed_does_not_let_a_chain_overrule_the_direction_map():
-    """§21.12: `dir_yields` disarms itself exactly where a chain is wrong.
+    """`dir_yields` disarms itself exactly where a chain is wrong.
 
     `sarcomere.trace` defaults it on, to stop a crossing myofibril being cut
-    in two (§20.14). But it overrules the map *when the chain disagrees with
+    in two. But it overrules the map *when the chain disagrees with
     the map*, which is also what a chain running across a bundle of parallel
     myofibrils does at every step. This module seeds with it off; the default
     of `sarcomere.trace` itself is untouched.
@@ -370,7 +369,7 @@ def test_the_seed_does_not_let_a_chain_overrule_the_direction_map():
     assert myo.SEED_DIR_YIELDS is False
     assert inspect.signature(
         myo.trace_iterative).parameters['seed_dir_yields'].default is False
-    # the audited tracer keeps its own default
+    # sarcomere.trace keeps its own default
     assert inspect.signature(
         myo.sarc.trace).parameters['dir_yields'].default is True
 

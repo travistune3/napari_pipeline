@@ -196,7 +196,7 @@ def measure_adhesions(image_7ch, max_dist_to_cell=15,
     min_aspect_for_alignment : float
         Adhesions rounder than this report ``ecm_angle_deviation`` as NaN — a
         near-circular region has no reliable major axis, so the angle would be
-        noise. Set to 0 to disable the gate and recover the old behaviour.
+        noise. Set to 0 to disable the gate.
     """
     # Peg every pixel-space distance gate to the dataset's pixel size so the
     # metrics measure the same physical neighbourhood regardless of um/px.
@@ -211,10 +211,9 @@ def measure_adhesions(image_7ch, max_dist_to_cell=15,
 
     dist_to_ecm, dist_to_cell = _distance_maps(ch)
 
-    # Structure-tensor orientation of the matrix. This replaced a skeleton-based
-    # alignment angle, which took its reference direction from the medial axis —
-    # the axis of a blob rather than of a fibre once coverage is high. The
-    # intensity field does not collapse that way. See AUDIT.md §12.
+    # Structure-tensor orientation of the matrix, not a medial-axis skeleton:
+    # once coverage is high a skeleton follows the axis of a blob rather than
+    # of a fibre, and the intensity field does not collapse that way.
     ecm_theta, ecm_energy = _ecm_orientation_field(ch['ecm_raw'])
     # "Enough gradient to have an orientation at all". Scaled to a fraction of
     # the image's own median gradient energy, so it adapts to exposure rather
@@ -397,7 +396,7 @@ def measure_cells(image_7ch, pixel_size_um=REFERENCE_PIXEL_SIZE_UM):
         # Mean force of the adhesions sitting on matrix. The off-ECM
         # counterpart was deleted with the other degenerate metrics: only 12% of
         # cells have any adhesion off ECM, so the comparison it existed to
-        # support could never be made (AUDIT.md §12).
+        # support could never be made.
         on_forces = [f for r, f in measured
                      if dist_to_ecm[int(r.centroid[0]), int(r.centroid[1])] <= 0]
         mean_force_on_ecm = float(np.mean(on_forces)) if on_forces else np.nan
@@ -582,7 +581,7 @@ def _structure_tensor(img, sigma=2.0, rho_sigma=6.0):
     eigen-decomposition gives the dominant orientation of the intensity field
     and how strongly that orientation is expressed, without thresholding or
     skeletonising anything — which is why it survives a near-confluent mask
-    where medial-axis methods collapse (docs/AUDIT.md O1).
+    where medial-axis methods collapse.
 
     Parameters
     ----------
@@ -635,33 +634,22 @@ def _ecm_texture_metrics(ecm_raw, ecm_mask, sigma=2.0, rho_sigma=6.0,
     """
     Coverage-robust ECM architecture metrics.
 
-    The skeleton metrics in ``measure_ecm`` are near-deterministic functions of
-    how much of the field is called matrix — measured on this data at Spearman
-    |rho| up to 0.87 against coverage — because skeletonisation returns the
+    Skeleton metrics of an ECM mask are near-deterministic functions of how
+    much of the field is called matrix, because skeletonisation returns the
     medial axis, and for a near-confluent mask neighbouring fibres merge into
-    blobs whose centrelines collapse into one. They therefore report coverage,
-    not architecture. See docs/AUDIT.md O1.
+    blobs whose centrelines collapse into one. Skeleton metrics therefore
+    report coverage, not architecture.
 
     These four are computed from the ECM *intensity* image rather than the
     binary mask (except the gap metric, which uses the mask's complement), and
-    screened on the 78 CF images for two properties fixed in advance: low
-    coupling to coverage, and between-mouse reliability at least as good as the
-    metrics they replace. Measured |rho| against coverage:
+    were chosen for two properties fixed in advance: low coupling to coverage,
+    and usable between-mouse reliability. Gap-size CV (as coverage-bound as a
+    skeleton), FFT anisotropy and GLCM homogeneity (too noisy between mice) do
+    not meet them and are deliberately absent.
 
-        ecm_gap_count_norm      0.193   (skeleton incumbents: 0.79 - 0.87)
-        ecm_coherence           0.250
-        ecm_glcm_contrast       0.265
-        ecm_orient_dispersion   0.285
-
-    Candidates that failed the screen and are deliberately absent: gap size CV
-    (rho = -0.808, as coverage-bound as the incumbents), FFT anisotropy and GLCM
-    homogeneity (between-mouse reliability 0.25 and 0.23, too noisy to carry a
-    per-mouse comparison).
-
-    None of these reach rho = 0, and they should not be expected to: if coverage
-    genuinely differs because the matrix genuinely differs, an architecture
-    metric *ought* to move with it. What has been removed is the mechanical
-    coupling, not the biology.
+    None of these is uncorrelated with coverage, nor should it be: if coverage
+    differs because the matrix differs, an architecture metric *ought* to move
+    with it. What they avoid is the mechanical coupling, not the biology.
 
     Parameters
     ----------
@@ -751,14 +739,11 @@ def measure_ecm(image_7ch, pixel_size_um=REFERENCE_PIXEL_SIZE_UM):
         ecm_gap_count_norm
 
     Everything here is computed from the ECM mask and the ECM intensity field.
-    A skeleton-derived group (skeleton_length, mean_fiber_width, branch_density,
-    mean_branch_length, dead_end_ratio, sholl_auc, sholl_peak) was removed on
-    2026-08-27: medial-axis topology only measures architecture when the
-    structure is thin relative to the gaps between its parts, and dilating a
-    real mask by 12 px — identical underlying structure — destroyed 96% of its
-    branches. See AUDIT.md §12 for the measurements, and do not reintroduce
-    branch counts or Sholl analysis for a near-confluent matrix without reading
-    it first.
+    There are deliberately no skeleton, fibre-width, branch or Sholl metrics:
+    medial-axis topology only measures architecture when the structure is thin
+    relative to the gaps between its parts, and dilating a mask — identical
+    underlying structure — destroys most of its branches. Do not add them for
+    a near-confluent matrix.
 
     Parameters
     ----------
@@ -827,14 +812,10 @@ METRIC_REGISTRY = {
     'ECM Gap Density':                    ('ecm', 'ecm_gap_density_per_um2'),
 }
 
-# Fifteen metrics were removed on 2026-08-27 (AUDIT.md §12): five degenerate
-# (near-constant, so carrying no information) and ten instrument-invalid (the
-# measurement is wrong on this data whatever its value — everything derived from
-# a medial-axis skeleton, plus Sholl analysis, which measures how an arbor
-# radiates from a soma and a confluent matrix has no soma). They were kept as
-# computed-but-unranked columns for a while; that only meant the CSVs carried
-# numbers nobody should read. AUDIT.md §12 holds the measurement behind each
-# one and is the thing to read before reintroducing any of them.
+# Not in the registry, on purpose: near-constant metrics (no information) and
+# instrument-invalid ones — anything derived from a medial-axis skeleton, and
+# Sholl analysis, which measures how an arbor radiates from a soma when a
+# confluent matrix has no soma. `tests/test_metrics.py` keeps them out.
 
 # Optimal plot type for each metric — used by the analysis tab to auto-select
 # the most visually informative representation without a user dropdown.
@@ -989,13 +970,12 @@ METRIC_META = {
     },
     # Coverage-robust ECM architecture. These read the ECM *intensity* channel
     # rather than the binary mask, so they are not gated by the ECM-mask
-    # checkbox — mask quality is not what limits them. They remain subject to
-    # O1 root cause #1 (whether that channel is really matrix), which is a
-    # question about the acquisition, not the segmentation.
+    # checkbox — mask quality is not what limits them. Whether that channel is
+    # really matrix is a question about the acquisition, not the segmentation.
     'ECM Coherence': {
         'unit': '',
         'depends_on': 'ecm_channel',
-        'description': 'Per-image. Structure-tensor coherence of the ECM intensity field (0–1). 0 = isotropic texture, 1 = strongly oriented fibres. A ratio of local eigenvalues, so it is invariant to brightness and to how much of the frame is occupied — unlike the skeleton metrics, which track coverage at |rho| up to 0.87.',
+        'description': 'Per-image. Structure-tensor coherence of the ECM intensity field (0–1). 0 = isotropic texture, 1 = strongly oriented fibres. A ratio of local eigenvalues, so it is invariant to brightness and to how much of the frame is occupied — unlike skeleton metrics, which track coverage.',
     },
     'ECM Orientation Dispersion': {
         'unit': '',

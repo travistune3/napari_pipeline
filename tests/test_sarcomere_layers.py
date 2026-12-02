@@ -1,16 +1,13 @@
 # -*- coding: utf-8 -*-
 """The Sarcomere tab must not rebuild the scenegraph on every re-run.
 
-Running a detection, changing a parameter and running again used to remove
-all seven layers and add them back inside one callback. On Windows that came
-back as
+Removing every layer and adding it back inside one callback is, on Windows,
 
     OSError: exception: access violation reading 0x000000000000001C
 
-from inside vispy's glDrawArrays. These tests pin the reuse: the second run updates every layer in place and
-removes nothing that both runs produce. Points and Shapes were the last two
-still being torn down and rebuilt inside one callback; a run that finds
-nothing now empties them instead of removing them.
+from inside vispy's glDrawArrays. These tests pin the reuse: the second run
+updates every layer in place and removes nothing that both runs produce, and
+a run that finds nothing empties Points and Shapes instead of removing them.
 """
 
 import numpy as np
@@ -342,7 +339,7 @@ def test_rejected_links_are_absent_when_nothing_was_recorded():
 
 
 def test_ends_only_narrows_the_rejected_links_to_chain_ends():
-    """§20.11 asked what lies beyond a chain *end*, a narrower question."""
+    """What lies beyond a chain *end* is a narrower question."""
     tab = _tab()
     res = _result(n_obj=6)                    # one chain, 0..5, ends 0 and 5
     res['rejected'] = {(0, 3): 'bend',        # touches end 0  -> kept

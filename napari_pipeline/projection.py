@@ -10,16 +10,14 @@ Actinin: per-slice alpha bleed-through correction (ECM → actinin) then mean,
 **Mean, not sum — depth invariance.**  These four channels are the inputs to
 the random-forest pixel classifier, whose features are absolute intensities, so
 the projected brightness must not depend on how many slices the operator
-acquired.  A sum makes it depend directly: stacks in this data span 36-97
-slices, and under the old sum projection ECM mask fraction tracked slice count
-at Spearman rho = +0.80 (p = 3e-18) — deep stacks came out 96% "matrix", shallow
-ones 63%.  A mean removes that scaling.
+acquired.  A sum makes it depend directly — deep stacks would come out mostly
+"matrix" — and a mean removes that scaling.
 
 Caveat: a mean is only depth-invariant if the extra slices contain comparable
 signal.  Where a deep stack is deep because of empty space above and below the
 cell, averaging dilutes rather than inflates.  ``z_sharpness_trim`` (off by
 default) drops out-of-focus leading/trailing slices and makes the mean closer
-to genuinely invariant; verify with docs/AUDIT.md §5.6 rather than assuming.
+to genuinely invariant; verify it on your data rather than assuming.
 
 FRET channels (clover/fret/ruby): per-slice FRET correction then weighted-mean
 project using the background-subtracted acceptor (ruby) intensity *masked to
@@ -402,11 +400,11 @@ def project_channels(stack_zcyx, fret_params, lut_eff, lut_force,
                   f"{n_sat} voxel(s) ({100.0 * n_sat / arr.size:.3f}%) — "
                   f"intensity-based features there are clipped")
 
-    # P2: the non-FRET channels get the same per-slice offset removal as the
-    # FRET ones. The offset is a per-acquisition constant that the classifier
-    # would otherwise see as signal — it varies 10-60 counts between images in
-    # the CF set, against real signal of only 140-390 counts. Saturation was
-    # already read off the raw stack above, so subtracting here is safe.
+    # The non-FRET channels get the same per-slice offset removal as the FRET
+    # ones. The offset is a per-acquisition constant that the classifier would
+    # otherwise see as signal, and it varies between images by a sizeable
+    # fraction of the real signal. Saturation is read off the raw stack above,
+    # so subtracting here is safe.
     col_zyx   = _prep_stack(col_zyx)
     actin_zyx = _prep_stack(actin_zyx)
 
@@ -426,10 +424,9 @@ def project_channels(stack_zcyx, fret_params, lut_eff, lut_force,
         actinin = _collagen_guided_suppress(collagen, actinin)
         print("[Projection] Collagen-guided suppression applied.")
 
-    # Weighted mean is the only FRET projection. Max projection was removed
-    # (P23): it takes the single brightest slice per pixel, so it reports the
-    # extreme of a noisy per-slice efficiency rather than an estimate of it,
-    # and it was never reachable from the UI.
+    # Weighted mean is the only FRET projection. Not max: it takes the single
+    # brightest slice per pixel, so it reports the extreme of a noisy
+    # per-slice efficiency rather than an estimate of it.
     fc_2d  = _fret_weighted_mean(fc_vol,  weight_vol)
     eff_2d = _fret_weighted_mean(eff_vol, weight_vol)
     print(f"[Projection] FRET weighted-mean projection "

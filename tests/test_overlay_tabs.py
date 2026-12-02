@@ -71,7 +71,7 @@ def _switch(ov, loop, current, index):
 
 
 def test_the_leaving_tab_tears_down_before_the_arriving_tab_builds():
-    """The exact failure: Myofibrils -> Sarcomere used to build then destroy."""
+    """Myofibrils -> Sarcomere must destroy first, then build."""
     ov, log, loop, current = _setup(start=2)
     _switch(ov, loop, current, 1)
     assert log == [('hidden', 'myofibril'), ('shown', 'sarcomere')]

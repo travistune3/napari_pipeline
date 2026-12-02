@@ -1,9 +1,10 @@
 """The channel-5 three-state contract, and the NaN-aware force statistics.
 
-Findings guarded here — see docs/AUDIT.md:
-  F4  mean_force averaged structural zeros while median_force excluded them
-  3.3 regionprops(...).intensity_mean returns NaN if *any* pixel is NaN, which
-      would poison every force metric
+Contracts guarded here:
+  * mean and median force are both over measured pixels, never over the
+    structural zeros outside adhesions
+  * regionprops(...).intensity_mean returns NaN if *any* pixel is NaN, which
+    would poison every force metric, so force statistics never use it
 
 This is the highest-value file in the suite: these failures are silent. Nothing
 raises, nothing warns; the force numbers are just quietly wrong.
@@ -50,7 +51,7 @@ def test_the_three_states_are_distinguishable():
 # -- NaN-aware statistics --------------------------------------------------
 
 def test_stats_ignore_unmeasurable_pixels():
-    """F4/3.3. The mean is over measured pixels, not over NaN or zeros."""
+    """The mean is over measured pixels, not over NaN or zeros."""
     force_int, labels = _one_adhesion([2.0, 4.0, np.nan, 6.0])
     stats = _adhesion_force_stats(force_int, labels)
     mean, mx, med, valid_frac = stats[1]
@@ -61,7 +62,7 @@ def test_stats_ignore_unmeasurable_pixels():
 
 
 def test_mean_and_median_use_the_same_population():
-    """F4 exactly: the two columns disagreed because one counted zeros."""
+    """Mean and median must not disagree because one counts zeros."""
     force_int, labels = _one_adhesion([5.0, 5.0, 5.0, np.nan])
     mean, _, med, _ = _adhesion_force_stats(force_int, labels)[1]
     assert mean == pytest.approx(med) == pytest.approx(5.0)

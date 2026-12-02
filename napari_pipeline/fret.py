@@ -43,8 +43,7 @@ def warn_channel_collisions(channel_map):
 
     Sharing ``ecm`` with ``fret`` is a different and milder situation: it is the
     deliberate ECM-proxy configuration of the CF dataset, flagged by
-    ``ecm_is_real=False`` and reported by the audit as O1, not a mistake to warn
-    about here.
+    ``ecm_is_real=False``, not a mistake to warn about here.
 
     Returns the list of warning strings (also printed), so callers can surface
     them in a UI rather than only on stdout.

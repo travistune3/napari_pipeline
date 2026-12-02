@@ -3,10 +3,8 @@
 
 **Exploratory, like everything in `sarcomere.py`.** Nothing here is called by
 ``batch.py``, nothing is registered in ``analysis.METRIC_REGISTRY``, and no
-column it could produce appears in any CSV. Read AUDIT §18–§21 before
-believing a number it returns, and judge it against the negative controls of
-§19.9 / §20.9 (`docs/snippets/myofibril_iterative/run_controls.py`) rather
-than against how the chains look.
+column it could produce appears in any CSV. The Myofibrils tab displays it.
+Judge it against the negative controls, not against how the chains look.
 
 Why a second tracer
 -------------------
@@ -18,15 +16,12 @@ algorithm cause it, and each is answered here:
    searches under the same isotropic ``[1.2, 2.6] µm`` annulus, the same
    `DIR_TOL_DEG` and the same `DEFAULT_THRESHOLD` as an isolated pair.
    Evidence a chain has earned buys it nothing. Here a chain searches with
-   its **own** axis, its **own** median spacing and an anisotropic window, and
-   inside that window — and nowhere else — it may re-detect at a **lower**
-   threshold. The global threshold, which §19.9 says is the whole ballgame,
-   is untouched.
+   its **own** axis, its **own** median spacing and an anisotropic window.
+   The global threshold is untouched.
 2. **``deg[i] >= 2`` is irreversible and the sweep is greedy largest-first.**
-   §20.11 measured 28% of chain ends as ``'contended'``: cleared every rule,
-   lost to a better partner, no undo. So one early wrong link permanently caps
-   a real myofibril while the disk it took sits in a fake pair. `contend`
-   is the backtrack that loop lacks.
+   A pair that cleared every rule and lost to a better partner has no undo,
+   so one early wrong link permanently caps a real myofibril while the disk
+   it took sits in a fake pair. `contend` is the backtrack that loop lacks.
 3. **Everything is a per-link binary.** No chain-level score exists, so a
    two-disk coincidence and a fifteen-disk myofibril are the same kind of
    object to the code. Here a chain carries a score built from six terms, all
@@ -34,27 +29,25 @@ algorithm cause it, and each is answered here:
 
 What it does **not** claim
 --------------------------
-* The chain-derived sarcomere length is still not a length. §19.5 measured
-  `trace`'s dependence on the midpoint of its own distance gate at slope
-  0.38. Growth driven by the chain's own spacing rather than by the gate
-  should lower that, and `gate_sweep.py` measures it — but until that number
-  is in AUDIT §21, **quote `sarcomere.patch_maps`**, which has no tuning
-  parameter.
-* §20.12 is upstream of all of this and is untouched. The isotropic annulus
-  imposes the sarcomere spacing in *every* direction, so a chain running
-  **along** a z-line is identical to one crossing sarcomeres. Growing chains
-  longer does not distinguish them; it grows both. `resp_ang` (§1.5 of the
-  §21 plan, and the ``perp`` score term here) is the one signal that could,
-  and it enters at **weight zero** until the controls say otherwise.
+* The chain-derived sarcomere length is still not a length: predicting from
+  the chain's own spacing does not escape the distance gate, because the seed
+  that spacing starts from came from the gate. **Quote
+  `sarcomere.patch_maps`**, which has no tuning parameter.
+* Chains running across a bundle of parallel myofibrils are mostly a stage-1
+  and seeding problem, not a growth problem: growth accepts few of the
+  windows it opens, so the seeds dominate. The hybrid stage-1 filter and
+  seeding with `SEED_DIR_YIELDS` off are what reduce them.
 * Longer chains are worthless if the negative controls lengthen with them.
-  The pass condition is chain length up **and** the actinin-to-clover link
-  ratio unmoved. Both moving together means the growth is eating noise.
+  The pass condition is chain length up **and** the collagen control still
+  empty, checked against an independently measured fibril direction rather
+  than a link ratio alone. Both moving together means the growth is eating
+  noise.
 
 Conventions
 -----------
 Every angle here is ``atan2(dy, dx)`` mod 180 — `sarcomere.axis_diff` is the
 only comparison used. Mixing that with `regionprops`' row-axis convention
-silently inverted the perpendicularity rule once already (§20.2).
+silently inverts the perpendicularity rule.
 
 Every distance parameter is in **microns** and is scaled by ``px_um`` at use;
 everything the module returns is in **pixels** except the sarcomere lengths,
@@ -88,17 +81,16 @@ __all__ = [
 # calibrated, and the ones with a measured justification say so.
 # --------------------------------------------------------------------------
 
-#: Score weights. ``perp`` is **off** — it is the one term built on a signal
-#: nothing has measured here (`sarcomere.stage1`'s per-pixel ridge angle), and
-#: it is switched on only if `run_controls.py` says it may be. The others are
+#: Score weights. ``perp`` is **off**: measured at matched stage 1 it leaves
+#: the negative control unchanged and only costs the positive channel. The
+#: others are
 #: equal at 1.0 except ``response``, at 0.5: the stage-1 response is what the
 #: threshold already gated, so it is corroboration rather than evidence.
 DEFAULT_WEIGHTS = dict(length=1.0, straight=1.0, spacing=1.0, direction=1.0,
                        response=0.5, perp=0.0)
 
-#: A chain of this many z-disks scores full marks for length. Eight is where
-#: §20.9's headline statistic sits ("z-disks in chains >= 8"), so the score
-#: saturates at the length the audit already reports.
+#: A chain of this many z-disks scores full marks for length, matching the
+#: "z-disks in chains >= 8" statistic the controls report.
 N_REF = 8
 
 #: Spacing coefficient of variation at which the spacing term reaches zero.
@@ -134,38 +126,26 @@ GROW_BEND_MIN = 150.0
 
 #: Local re-detection threshold, as a fraction of the global one -- used only
 #: when ``grow_redetect`` is explicitly turned on, which **is not the default**
-#: and must not become one. AUDIT §21.3 measured it: with re-detection on, the
-#: actinin chains lengthen (median 4 -> 11, z-disks in chains >= 8 0.28 ->
-#: 0.88) and **the clover negative control lengthens exactly as much** (4 ->
-#: 11.2, 0.03 -> 0.88). The actinin:clover *link* ratio holds at 3.6 -> 3.5
-#: only because both sides scale by the same factor, which is what a ratio
-#: cannot see. The non-circular §20.4 test moves the wrong way too: the median
-#: angle between a link and the independently measured spectral fibril
-#: direction goes 32.3° -> 36.1°, back towards the 45° chance line.
-#:
-#: So this is §19.9's finding again, from the other side: a threshold that
-#: adapts to its input passes structure wherever there is any. The window
-#: being small and evidence-conditioned did **not** save it.
+#: and must not become one: with re-detection on, the clover control
+#: lengthens exactly as much as actinin and links depart further from the
+#: independently measured fibril direction. A threshold that adapts to its
+#: input passes structure wherever there is any; a small, evidence-conditioned
+#: window does not change that.
 GROW_THRESH_FRAC = 0.6
 
 #: Smallest re-detected blob, in µm². `sarcomere.zline_mask`'s own floor.
 GROW_MIN_AREA_UM2 = 0.05
 
 #: A growth candidate must carry at least this fraction of its chain's own
-#: median stage-1 response. Growth had no response floor at all, so a chain
-#: could be extended onto anything the geometry allowed: measured on CM
-#: actinin, **23% of chain ends sat below 0.7x their chain's interior median
-#: and 5% below 0.5x** -- the "noise at the end" of AUDIT §21.9. This is a
-#: *relative* floor on purpose. An absolute one is the global threshold again,
-#: and a dim myofibril is still a myofibril; what is not is a chain whose end
-#: is much weaker than the rest of itself.
+#: median stage-1 response, so a chain does not trail off into noise at its
+#: ends. It is *relative* on purpose: an absolute floor is the global
+#: threshold again, and a dim myofibril is still a myofibril; what is not is a
+#: chain whose end is much weaker than the rest of itself.
 GROW_RESP_FRAC = 0.5
 
 #: Seeding. `sarcomere.trace(reciprocal=True)` is reused **unchanged** as the
-#: seeding rule -- §20.9 measured it as the thing that discriminates (collagen
-#: links 31 -> 3 while actinin keeps two thirds), and reusing it keeps
-#: continuity with the audit instead of inventing a new seed. Its four-disk
-#: floor is inherited on purpose.
+#: seeding rule, because its reciprocal-support test is what rejects the
+#: collagen control. Its four-disk floor is inherited on purpose.
 SEED_MIN_LEN = 4
 SEED_SCORE_MIN = 0.0
 
@@ -181,35 +161,27 @@ MAX_ITERS = 12
 #: Whether the spectral direction map may be **overruled** at seed time by a
 #: chain whose own arm disagrees with it -- `sarcomere.trace`'s ``dir_yields``.
 #:
-#: `trace` defaults it **on**, and §20.14 measured why: where two myofibrils
-#: cross, the patch spectrum names whichever dominates and the other's links
-#: are refused, so the chain ends at the crossing. Overruling the map there
-#: recovers 9% of chain ends.
+#: `trace` defaults it **on**: where two myofibrils cross, the patch spectrum
+#: names whichever dominates and the other's links are refused, so the chain
+#: would end at the crossing.
 #:
 #: But it overrules the map *precisely when the chain disagrees with it*, and
 #: that is also the signature of a chain running the wrong way -- so **the
 #: more wrong a chain is, the more readily the one rule that would stop it
 #: disarms itself.** A chain crossing a bundle of parallel myofibrils
-#: disagrees with the local direction by ~70 deg at every step, and sails
-#: through. §20.14 measured what `dir_yields` recovers; nothing measured what
-#: it lets in, because there was no instrument for cross-fibril chains until
-#: §21.10 built one.
+#: disagrees with the local direction at every step, and sails through. Off at
+#: seed time, cross-fibril chains fall sharply and correctly aligned chains
+#: rise, for a small cost in links.
 #:
-#: With it off at seed time, on 4 CM images under the hybrid filter: chains
-#: running across the fibrils **19.2% -> 7.1%**, and with §21.8's tie-break as
-#: well **4.9%** -- while the *correct* chains go **up**, 84 -> 97, because
-#: disks freed from bogus chains are picked up by the right ones. It costs
-#: 2.6% of links and takes z-disks in chains >= 8 from 0.355 to 0.336.
-#:
-#: `sarcomere.trace`'s own default is **unchanged**; this is what
-#: `trace_iterative` passes when seeding, and ``seed_kw`` overrides it.
+#: `sarcomere.trace`'s own default stays on; this is what `trace_iterative`
+#: passes when seeding, and ``seed_kw`` overrides it.
 SEED_DIR_YIELDS = False
 
 PHASES = ('seed', 'grow', 'contend', 'prune')
 
 #: Every reason a search window can come back empty-handed, in the order the
 #: checks are applied. The window is drawn in the colour of its reason, which
-#: is what answers "why did this chain stop here" (§21).
+#: is what answers "why did this chain stop here".
 REASONS = ('no_candidate', 'below_thresh', 'across', 'along', 'bend',
            'direction', 'claimed', 'contend_lost', 'score')
 
@@ -360,8 +332,8 @@ class _Chain:
         the chain's median step, which aims the next prediction too far, and
         it inflates the CV, which is the score term that would then condemn a
         chain **for having successfully crossed a gap**. Measured on the
-        crossing case in `tests/test_myofibril.py`, that alone was enough for
-        a three-disk fragment to take a disk back off a seven-disk chain.
+        crossing case in `tests/test_myofibril.py`, charging it in full lets a
+        three-disk fragment take a disk back off a seven-disk chain.
 
         ``k`` is recovered as the nearest whole multiple of the chain's own
         unbridged median, which is the same test `sarcomere.trace` applies
@@ -387,8 +359,7 @@ class _Chain:
         """The chain's **own** median link length, in pixels.
 
         `sarcomere.chain_step`'s quantity, and the reason growth does not read
-        its spacing off the distance gate. §19.5 measured that circularity;
-        this is the departure from it.
+        its spacing off the distance gate.
         """
         d = self.steps()
         return float(np.median(d)) if d.size else self.ctx.default_step
@@ -445,17 +416,13 @@ class _Chain:
 
         `sarcomere.stage1` computes a per-pixel ridge orientation for the
         ``'ridge'`` and ``'hybrid'`` filters, `sarcomere.detect` returns it as
-        ``resp_ang``, and **nothing has ever consumed it**. It bears on
-        §20.12: `dir_map` is single-valued per 64-px patch and cannot separate
-        a chain running *along* a z-line from one crossing sarcomeres, while
-        this is per-pixel and measures the z-line's own long axis -- a real
-        link crosses it, a fake chain along a z-line runs parallel to it.
-
-        This is **not** the structure tensor §20.11 rejected; that was
-        measured at chance (44.6° against an ideal 90°) and this is a
-        different estimator with its own selectivity argument. It is
-        nonetheless unmeasured here, which is why `DEFAULT_WEIGHTS` gives it
-        weight zero.
+        ``resp_ang``. `dir_map` is single-valued per patch and cannot
+        separate a chain running *along* a z-line from one crossing
+        sarcomeres, while this is per-pixel and measures the z-line's own long
+        axis -- a real link crosses it, a fake chain along a z-line runs
+        parallel to it. It is a different estimator from the structure tensor,
+        which measures at chance here. Measured as a score term it does not
+        discriminate, which is why `DEFAULT_WEIGHTS` gives it weight zero.
         """
         if self.ctx.resp_ang is None:
             return None
@@ -605,7 +572,7 @@ class _Ctx:
 
     # -- the spectral direction map, read exactly as `trace` reads it -----
     def _local_dirs(self, y, x):
-        """Every patch direction measured **over** this point (§20.15).
+        """Every patch direction measured **over** this point.
 
         `fibril_direction` strides by half a patch, so a point lies inside up
         to four windows and the angle describes the window, not its centre.
@@ -630,11 +597,10 @@ class _Ctx:
     def _locked_dirs(self, y, x):
         """Every hand-drawn angle governing this point (`dir_lock`).
 
-        Covering patches count, not just the centred one. That is the same
-        departure from §20.15's rescue-only contract that `sarcomere.trace`
-        makes for a hint, and for the same reason: a hand-drawn axis is not
-        the weak evidence an off-centre spectral estimate is, and §21.10
-        measured 67% of chains sitting where the spectrum says nothing.
+        Covering patches count, not just the centred one, as in
+        `sarcomere.trace`: a hand-drawn axis is not the weak evidence an
+        off-centre spectral estimate is, and most chains sit where the
+        spectrum says nothing.
         """
         if self.dir_lock is None or self.dir_map is None:
             return []
@@ -717,8 +683,8 @@ def trace_iterative(
     **seed** — `sarcomere.trace` unchanged, run over the objects nothing owns
     yet, keeping only chains of at least ``seed_min_len`` that clear
     ``seed_score_min``. Everything else's disks return to the free pool. The
-    audited reciprocal-support test is deliberately reused as the seeding rule
-    rather than replaced: §20.9 measured it as the thing that discriminates.
+    reciprocal-support test is deliberately reused as the seeding rule
+    rather than replaced, because it is what discriminates.
 
     **grow** — at each chain end, predict ``P_end + k * step * u`` from the
     chain's **own** axis and **own** median spacing and search an anisotropic
@@ -726,16 +692,15 @@ def trace_iterative(
     ``k`` runs 1..``grow_max_k`` so a missing z-disk is spanned natively; a
     ``k > 1`` link is a bridge and is excluded from the returned sarcomeres.
     If no object sits in the window and ``grow_redetect`` is on -- **it is
-    off by default, and AUDIT §21.3 says leave it off** -- the stage-1
-    response is thresholded **inside that window only** at
+    off by default and should stay off**; see `GROW_THRESH_FRAC` -- the
+    stage-1 response is thresholded **inside that window only** at
     ``grow_thresh_frac * thresh`` and the largest component of at least
     ``grow_min_area_um2`` becomes a new object with ``origin='grown'``. It is
-    kept, off, because the mechanism is worth being able to see and because
-    the number that condemns it is worth being able to reproduce.
+    kept so the mechanism and its failure on the controls stay reproducible.
 
     A candidate must also carry ``grow_resp_frac`` of the chain's **own**
     median stage-1 response, which is what stops a chain trailing off into
-    noise at its ends (§21.9).
+    noise at its ends.
 
     **contend** — where the wanted disk is already claimed, the scores are
     compared. A grower exceeding the owner by ``contend_margin`` takes it; the
@@ -764,16 +729,14 @@ def trace_iterative(
         changes**, and it is passed through to the seeding `sarcomere.trace`
         as well, so a hint constrains the seeds it constrains the growth of.
 
-        It exists because both halves of §21.8-§21.12 route through
-        ``dir_map``: where several myofibrils run in parallel their lateral
-        packing lands in the same spectral band as the striation, so the
-        argmax can return the packing angle and the ``direction`` rule then
-        *endorses* a chain laid across the bundle; and where the map is NaN
-        -- 67% of chains, §21.10 -- nothing constrains at all. See
+        It exists because ``dir_map`` can be wrong or silent: where several
+        myofibrils run in parallel their lateral packing lands in the same
+        spectral band as the striation, so the argmax can return the packing
+        angle and the ``direction`` rule then *endorses* a chain laid across
+        the bundle; and where the map is NaN nothing constrains at all. See
         `napari_pipeline.dir_hints`.
     history : list or None
-        Left ``None`` this function behaves exactly as it does without the
-        parameter -- **not one link changes**. Pass a list and it is filled
+        ``None`` by default, which records nothing and changes no link. Pass a list and it is filled
         with one `Step` per phase-execution.
     seed_dir_yields : bool
         Whether a seed chain may overrule the spectral direction map by
@@ -896,9 +859,8 @@ def trace_iterative(
         Returns the new object index, or ``None``. **The global threshold is
         untouched**; what makes a lower one affordable here is that the window
         is a fraction of a sarcomere across and is conditioned on evidence the
-        chain has already earned. §19.9's finding -- that a threshold which
-        passes a fixed fraction of the input cannot tell actinin from collagen
-        -- is about the global gate, and this is not it.
+        chain has already earned. The controls reject it anyway; see
+        `GROW_THRESH_FRAC`.
         """
         if ctx.resp is None:
             return None, 'below_thresh'
